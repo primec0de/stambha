@@ -99,7 +99,7 @@ fn on(option: &str) -> bool {
     value(option) == "on"
 }
 
-fn forks() -> [Fork; 28] {
+fn forks() -> [Fork; 29] {
     [
         Fork {
             valid: &["--acpi-hardware"],
@@ -282,6 +282,16 @@ fn forks() -> [Fork; 28] {
                 ("--host-cursor ON", Error::HostCursor),
             ],
             duplicate: Some(Error::DuplicateHostCursor),
+        },
+        Fork {
+            valid: &["--smt-pairing mixed", "--smt-pairing split"],
+            set: |o, t| o.smt_mixed = Some(t.ends_with("mixed")),
+            bad: &[
+                ("--smt-pairing", Error::SmtPairing),
+                ("--smt-pairing on", Error::SmtPairing),
+                ("--smt-pairing MIXED", Error::SmtPairing),
+            ],
+            duplicate: Some(Error::DuplicateSmtPairing),
         },
         Fork {
             valid: &["--i915-guc auto", "--i915-guc off", "--i915-guc on"],

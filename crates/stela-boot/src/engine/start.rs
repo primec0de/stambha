@@ -381,6 +381,15 @@ fn start(handoff: u64) -> Started {
             "off"
         },
     ));
+    // Before the PEs are placed on the host's workers
+    // (`stela_boot_core::topology::placement`).
+    if options.smt_mixed() {
+        stela_boot_core::topology::SMT_MIXED.store(true, core::sync::atomic::Ordering::Relaxed);
+        output::arguments(format_args!(
+            "FEATURES SMT pairing mixed: one efficiency and one performance PE on each core \
+             (--smt-pairing mixed)\n"
+        ));
+    }
     // Before any processor asks for its speed ([`ask_for_speed`]). A
     // low-power laptop's default is decided later (`balance_processors`).
     if options.cpu_balanced && !options.no_cpu_balanced {
