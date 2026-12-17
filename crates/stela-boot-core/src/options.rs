@@ -573,6 +573,19 @@ pub const PACK_PRELOAD: &str = "--pack-preload";
 /// never writes, so the options revision stays 13.
 pub const HOST_CURSOR: &str = "--host-cursor";
 
+/// How the guest's PEs share the host's SMT cores (`--smt-pairing
+/// mixed|split`, split unless mixed is given). `split` keeps the guest's
+/// efficiency PEs on their own cores and its performance PEs on others
+/// (`topology::placement`), so background work never slows foreground work,
+/// but each kind has half the host's cores even when the other kind idles.
+/// `mixed` puts one efficiency PE and one performance PE on each core, so
+/// whichever kind is busy has every core while the other idles: on a 4-core,
+/// 8-thread i5-8350U the efficiency PEs ran saturated on two cores while
+/// the other two were 82-94% idle (T480 boot 28, 2026-12-17). Only hosts
+/// whose workers are all of one class are dealt again. A hand-written
+/// opt-in setup never writes, so the options revision stays 13.
+pub const SMT_PAIRING: &str = "--smt-pairing";
+
 /// Cables an emulated Magic Trackpad 2 fed by the host's precision
 /// touchpads (`--trackpad mt2|builtin`): a hand-written opt-in, in a
 /// startup choice of its own, that setup never writes (so the options
@@ -974,6 +987,10 @@ pub struct System {
     /// Show the pointer at the host's position ([`HOST_CURSOR`]): `None`
     /// unless given, which leaves it off ([`Self::host_cursor`]).
     pub host_cursor: Option<bool>,
+    /// Deal one efficiency and one performance PE to each SMT core
+    /// ([`SMT_PAIRING`]): `None` unless given, which keeps them split
+    /// ([`Self::smt_mixed`]).
+    pub smt_mixed: Option<bool>,
     /// Whether a laptop takes its laptop features unasked ([`LAPTOP`]);
     /// [`Laptop::Auto`] unless given ([`Self::laptop`]).
     pub laptop: Option<Laptop>,
@@ -1175,6 +1192,7 @@ impl Default for System {
             tier2_check: false,
             pack_preload: None,
             host_cursor: None,
+            smt_mixed: None,
             laptop: None,
             hybrid_scanout: None,
             asus_mode: None,
@@ -1475,6 +1493,11 @@ impl System {
     /// the line; `--host-cursor off` gives the guest's own pointer back.
     pub fn host_cursor(&self) -> bool {
         self.host_cursor.unwrap_or(true)
+    }
+
+    /// Whether `--smt-pairing mixed` was given ([`SMT_PAIRING`]).
+    pub fn smt_mixed(&self) -> bool {
+        self.smt_mixed == Some(true)
     }
 
     /// Whether i915 may start an Intel GPU's GuC: `--i915-guc`, else auto.
@@ -1904,6 +1927,11 @@ impl fmt::Display for System {
         line.value(
             HOST_CURSOR,
             self.host_cursor.map(|on| if on { "on" } else { "off" }),
+        )?;
+        line.value(
+            SMT_PAIRING,
+            self.smt_mixed
+                .map(|mixed| if mixed { "mixed" } else { "split" }),
         )?;
         line.value(LAPTOP, self.laptop.map(Laptop::name))?;
         line.value(

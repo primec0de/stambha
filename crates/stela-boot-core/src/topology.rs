@@ -4,6 +4,7 @@
 
 use crate::Result;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 use stela_contracts::refuse;
 
 /// Logical processors the native executor can own. Hosts with more run on
@@ -151,6 +152,25 @@ pub fn placement(
     cores: &[u32],
     boot: usize,
 ) -> Result<Vec<usize>, PlacementError> {
+    placement_with(guest, host, cores, boot, SMT_MIXED.load(Ordering::Relaxed))
+}
+
+/// Set from `--smt-pairing mixed` (`options::SMT_PAIRING`) before the PEs
+/// are placed: [`placement`] then deals each SMT core one PE of each kind
+/// ([`mix_siblings`]) in place of keeping the kinds apart.
+pub static SMT_MIXED: AtomicBool = AtomicBool::new(false);
+
+/// [`placement`] with the SMT pairing given: `mixed` deals one efficiency and
+/// one performance slot to each shared core of a host whose workers are all
+/// of one class, so whichever kind is busy has every core while the other
+/// idles; otherwise the kinds keep cores apart ([`pair_siblings`]).
+pub fn placement_with(
+    guest: &[CoreClass],
+    host: &[CoreClass],
+    cores: &[u32],
+    boot: usize,
+    mixed: bool,
+) -> Result<Vec<usize>, PlacementError> {
     if guest.is_empty() || guest.len() > host.len() || cores.len() != host.len() {
         return Err(PlacementError::Cardinality);
     }
@@ -173,7 +193,11 @@ pub fn placement(
         .collect();
     if host.windows(2).all(|pair| pair[0] == pair[1]) {
         let mut assigned = original;
-        pair_siblings(guest, host, cores, boot, &mut assigned);
+        if mixed {
+            mix_siblings(guest, cores, boot, &mut assigned);
+        } else {
+            pair_siblings(guest, host, cores, boot, &mut assigned);
+        }
         return Ok(assigned);
     }
     let mut assigned = alloc::vec![usize::MAX; guest.len()];
@@ -230,6 +254,63 @@ pub fn placement(
 
 /// Whether a guest slot of `class` runs the work its kernel keeps away from
 /// its performance PEs.
+/// Deal the slots again over the workers they were given, the boot slot
+/// kept on its worker: each kind, the boot slot's first, in guest order, to
+/// the next core in host order that has a free worker and no slot of that
+/// kind yet, or else to the next core with a free worker. On a host of `n`
+/// cores of two threads and `n` slots of each kind, every core carries one
+/// of each.
+fn mix_siblings(guest: &[CoreClass], cores: &[u32], boot: usize, assigned: &mut [usize]) {
+    let mut workers: Vec<usize> = assigned.to_vec();
+    workers.sort_unstable();
+    // The cores of the assigned workers, in the order of their first worker,
+    // each with its workers in host order.
+    let mut order: Vec<(u32, Vec<usize>)> = Vec::new();
+    for &worker in &workers {
+        match order.iter_mut().find(|(core, _)| *core == cores[worker]) {
+            Some((_, on)) => on.push(worker),
+            None => order.push((cores[worker], alloc::vec![worker])),
+        }
+    }
+    let mut used: Vec<usize> = alloc::vec![assigned[boot]];
+    // The kinds each core carries.
+    let mut kinds: Vec<Vec<bool>> = alloc::vec![Vec::new(); order.len()];
+    if let Some(index) = order
+        .iter()
+        .position(|(core, _)| *core == cores[assigned[boot]])
+    {
+        kinds[index].push(efficient(guest[boot]));
+    }
+    let first = efficient(guest[boot]);
+    for kind in [first, !first] {
+        let mut cursor = 0;
+        for slot in 0..guest.len() {
+            if slot == boot || efficient(guest[slot]) != kind {
+                continue;
+            }
+            let free = |index: usize, used: &[usize]| {
+                order[index].1.iter().copied().find(|w| !used.contains(w))
+            };
+            let pick = (0..order.len())
+                .map(|step| (cursor + step) % order.len())
+                .find(|&index| !kinds[index].contains(&kind) && free(index, &used).is_some())
+                .or_else(|| {
+                    (0..order.len())
+                        .map(|step| (cursor + step) % order.len())
+                        .find(|&index| free(index, &used).is_some())
+                });
+            let Some(index) = pick else { continue };
+            let Some(worker) = free(index, &used) else {
+                continue;
+            };
+            assigned[slot] = worker;
+            used.push(worker);
+            kinds[index].push(kind);
+            cursor = index + 1;
+        }
+    }
+}
+
 fn efficient(class: CoreClass) -> bool {
     matches!(class, CoreClass::Efficiency | CoreClass::LowPower)
 }
