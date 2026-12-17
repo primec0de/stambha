@@ -602,6 +602,18 @@ pub const STORE_ESP: &str = "--store-esp";
 /// them. A hand-written opt-in setup never writes, so the options revision
 /// stays 13.
 pub const IO_CSTATES: &str = "--io-cstates";
+/// How the guest's PEs share the host's SMT cores (`--smt-pairing
+/// mixed|split`, split unless mixed is given). `split` keeps the guest's
+/// efficiency PEs on their own cores and its performance PEs on others
+/// (`topology::placement`), so background work never slows foreground work,
+/// but each kind has half the host's cores even when the other kind idles.
+/// `mixed` puts one efficiency PE and one performance PE on each core, so
+/// whichever kind is busy has every core while the other idles: on a 4-core,
+/// 8-thread i5-8350U the efficiency PEs ran saturated on two cores while
+/// the other two were 82-94% idle (T480 boot 28, 2026-12-17). Only hosts
+/// whose workers are all of one class are dealt again. A hand-written
+/// opt-in setup never writes, so the options revision stays 13.
+pub const SMT_PAIRING: &str = "--smt-pairing";
 
 /// Cables an emulated Magic Trackpad 2 fed by the host's precision
 /// touchpads (`--trackpad off|mt2|builtin`): a hand-written opt-in, in a
@@ -1025,6 +1037,10 @@ pub struct System {
     /// Admit ACPI `_CST` System I/O C2/C3 states ([`IO_CSTATES`]); off by
     /// default until tested across more firmware.
     pub io_cstates: bool,
+    /// Deal one efficiency and one performance PE to each SMT core
+    /// ([`SMT_PAIRING`]): `None` unless given, which keeps them split
+    /// ([`Self::smt_mixed`]).
+    pub smt_mixed: Option<bool>,
     /// Whether a laptop takes its laptop features unasked ([`LAPTOP`]);
     /// [`Laptop::Auto`] unless given ([`Self::laptop`]).
     pub laptop: Option<Laptop>,
@@ -1231,6 +1247,7 @@ impl Default for System {
             host_cursor: None,
             store_esp: false,
             io_cstates: false,
+            smt_mixed: None,
             laptop: None,
             hybrid_scanout: None,
             asus_mode: None,
@@ -1537,6 +1554,11 @@ impl System {
     /// else auto ([`crate::display_choice::choose`]).
     pub fn display_setting(&self) -> crate::display_choice::Setting {
         crate::display_choice::Setting::of(self.display_size, self.display_native)
+    }
+
+    /// Whether `--smt-pairing mixed` was given ([`SMT_PAIRING`]).
+    pub fn smt_mixed(&self) -> bool {
+        self.smt_mixed == Some(true)
     }
 
     /// Whether i915 may start an Intel GPU's GuC: `--i915-guc`, else auto.
@@ -1975,6 +1997,11 @@ impl fmt::Display for System {
         )?;
         line.flag(STORE_ESP, self.store_esp)?;
         line.flag(IO_CSTATES, self.io_cstates)?;
+        line.value(
+            SMT_PAIRING,
+            self.smt_mixed
+                .map(|mixed| if mixed { "mixed" } else { "split" }),
+        )?;
         line.value(LAPTOP, self.laptop.map(Laptop::name))?;
         line.value(
             HYBRID_SCANOUT,

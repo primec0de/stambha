@@ -134,6 +134,16 @@ impl ParseState<'_> {
             }
             STORE_ESP => options.store_esp = true,
             IO_CSTATES => options.io_cstates = true,
+            SMT_PAIRING => {
+                let mixed = match value().ok_or(Error::SmtPairing)? {
+                    "mixed" => true,
+                    "split" => false,
+                    _ => return Err(Error::SmtPairing),
+                };
+                if options.smt_mixed.replace(mixed).is_some() {
+                    return Err(Error::DuplicateSmtPairing);
+                }
+            }
             "--lid" => {
                 if options.lid.is_some() {
                     return Err(Error::DuplicateLid);

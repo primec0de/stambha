@@ -283,6 +283,69 @@ fn efficiency_slots_share_cores_and_performance_slots_keep_their_own() {
     }
 }
 
+/// `--smt-pairing mixed`: one PE of each kind on each core, so whichever kind
+/// is busy has every core, the boot PE on worker zero, and every slot still
+/// on a worker of its own.
+#[test]
+fn mixed_pairing_puts_one_pe_of_each_kind_on_each_core() {
+    use CoreClass::{Efficiency as E, Performance as P, Unknown as U};
+    let guest = [E, E, E, E, P, P, P, P];
+    // The T480's i5-8350U: four cores of two threads, every core's first
+    // thread then the second threads.
+    let cores = threads(8, 4);
+    let mixed = placement_with(&guest, &[U; 8], &cores, 0, true).unwrap();
+    assert_eq!(mixed, (0..8).collect::<Vec<_>>());
+    for core in 0..4 {
+        let on: Vec<_> = (0..8).filter(|&slot| cores[mixed[slot]] == core).collect();
+        assert_eq!(on.len(), 2, "core {core}");
+        assert_ne!(
+            efficient(guest[on[0]]),
+            efficient(guest[on[1]]),
+            "core {core}"
+        );
+    }
+    // Siblings numbered next to each other: still one of each per core.
+    let adjacent: Vec<u32> = (0..8).map(|worker| worker / 2).collect();
+    let mixed = placement_with(&guest, &[U; 8], &adjacent, 0, true).unwrap();
+    assert_eq!(mixed[0], 0);
+    for core in 0..4 {
+        let on: Vec<_> = (0..8)
+            .filter(|&slot| adjacent[mixed[slot]] == core)
+            .collect();
+        assert_eq!(on.len(), 2, "core {core}");
+        assert_ne!(
+            efficient(guest[on[0]]),
+            efficient(guest[on[1]]),
+            "core {core}"
+        );
+    }
+    // A performance boot PE: its kind is dealt first, from its own core on.
+    let mixed = placement_with(&[P, P, E, E], &[U; 4], &threads(4, 2), 0, true).unwrap();
+    assert_eq!(mixed[0], 0);
+    let mut sorted = mixed.clone();
+    sorted.sort_unstable();
+    assert_eq!(sorted, vec![0, 1, 2, 3]);
+    for core in 0..2 {
+        let on: Vec<_> = (0..4)
+            .filter(|&slot| threads(4, 2)[mixed[slot]] == core)
+            .collect();
+        assert_ne!(
+            efficient([P, P, E, E][on[0]]),
+            efficient([P, P, E, E][on[1]])
+        );
+    }
+    // Split, the default, keeps the kinds on cores apart as before.
+    assert_eq!(
+        placement_with(&guest, &[U; 8], &cores, 0, false),
+        Ok(vec![0, 4, 1, 5, 2, 3, 6, 7])
+    );
+    // A core of its own for every PE: mixed changes nothing.
+    assert_eq!(
+        placement_with(&guest, &[U; 8], &threads(8, 8), 0, true),
+        Ok((0..8).collect())
+    );
+}
+
 #[test]
 fn shared_cores_mix_kinds_on_one_core_at_most() {
     use CoreClass::{Efficiency as E, Performance as P, Unknown as U};
