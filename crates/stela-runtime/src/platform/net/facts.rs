@@ -33,6 +33,9 @@ const ADDRESSES: usize = 64;
 const ALERTS: usize = 8;
 /// Answer records read from one lookup's reply.
 const ANSWERS: usize = 16;
+/// Connections to port 443 followed from their first SYN, the oldest
+/// replaced first.
+const HANDSHAKES: usize = 128;
 /// Seconds from the NTP era (1900) to the Unix epoch (1970).
 const NTP_UNIX: u64 = 2_208_988_800;
 
@@ -57,8 +60,45 @@ struct Connections {
     server_hello: u64,
 }
 
+/// One family's handshakes to port 443, followed per connection: a SYN
+/// sent again for a connection no answer came for is a retry, not a new
+/// attempt, so lost frames are told from refused or slow servers.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Handshakes {
+    /// Connections the guest opened (their first SYN).
+    opened: u64,
+    /// SYNs sent again for a connection with no answer yet.
+    retried: u64,
+    /// Connections a SYN-ACK answered, and those of them that needed a retry.
+    answered: u64,
+    answered_after_retry: u64,
+    /// Connections a reset answered before any SYN-ACK.
+    refused: u64,
+    /// Connections replaced in the table with no answer.
+    unanswered: u64,
+}
+
+/// A connection followed from its first SYN, by its endpoints.
+#[derive(Clone, Copy)]
+struct Handshake {
+    guest: [u8; 16],
+    server: [u8; 16],
+    ports: (u16, u16),
+    v6: bool,
+    syns: u16,
+    done: bool,
+}
+
+/// QUIC (UDP to and from port 443) datagrams, each way.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Quic {
+    out: u64,
+    back: u64,
+}
+
 /// A frame's IP endpoints and its transport payload.
 struct Packet<'a> {
+    v6: bool,
     source: [u8; 16],
     destination: [u8; 16],
     protocol: u8,
@@ -84,6 +124,17 @@ pub struct Facts {
     next_address: usize,
     /// Whether a fact changed since the last [`Facts::line`].
     changed: bool,
+    /// Handshakes by family (IPv4, IPv6), the connections followed, and
+    /// the next one replaced.
+    handshakes: [Handshakes; 2],
+    followed: Vec<Handshake>,
+    next_followed: usize,
+    quic: [Quic; 2],
+    /// IP frames each way, and whether a handshake fact changed since the
+    /// last [`Facts::handshakes_line`].
+    frames_out: u64,
+    frames_in: u64,
+    handshakes_changed: bool,
 }
 
 impl Facts {
@@ -92,11 +143,16 @@ impl Facts {
         let Some(packet) = packet(frame) else {
             return;
         };
+        self.frames_out += 1;
         match packet.protocol {
             17 => {
                 let Some((_, destination, data)) = ports(packet.payload, 8) else {
                     return;
                 };
+                if destination == 443 {
+                    self.quic[usize::from(packet.v6)].out += 1;
+                    self.handshakes_changed = true;
+                }
                 if destination == 53 && data.len() >= 12 && data[2] & 0x80 == 0 {
                     let apple = question(data).is_some_and(|(name, _)| is_apple(&name));
                     self.lookups.asked += 1;
@@ -108,11 +164,14 @@ impl Facts {
                 }
             }
             6 => {
-                let Some((_, destination, data, flags)) = segment(packet.payload) else {
+                let Some((source, destination, data, flags)) = segment(packet.payload) else {
                     return;
                 };
                 if destination != 443 {
                     return;
+                }
+                if flags & 0x12 == 0x02 {
+                    self.syn(&packet, (source, destination));
                 }
                 if hello(data, 1) && server_name(data).is_some_and(is_apple) {
                     self.remember(packet.destination);
@@ -143,11 +202,16 @@ impl Facts {
         let Some(packet) = packet(frame) else {
             return;
         };
+        self.frames_in += 1;
         match packet.protocol {
             17 => {
                 let Some((source, _, data)) = ports(packet.payload, 8) else {
                     return;
                 };
+                if source == 443 {
+                    self.quic[usize::from(packet.v6)].back += 1;
+                    self.handshakes_changed = true;
+                }
                 if source == 53 && data.len() >= 12 && data[2] & 0x80 != 0 {
                     self.reply(data);
                 } else if source == 123 && data.len() >= 48 && data[0] & 7 == 4 {
@@ -156,11 +220,14 @@ impl Facts {
                 }
             }
             6 => {
-                let Some((source, _, data, flags)) = segment(packet.payload) else {
+                let Some((source, destination, data, flags)) = segment(packet.payload) else {
                     return;
                 };
                 if source != 443 {
                     return;
+                }
+                if flags & 0x12 == 0x12 || flags & 0x04 != 0 {
+                    self.answer(&packet, (destination, source), flags & 0x04 != 0);
                 }
                 let apple = self.is_apple_address(&packet.source);
                 let accepted = flags & 0x12 == 0x12;
@@ -226,6 +293,109 @@ impl Facts {
             clock(self.guest_clock),
             clock(self.server_clock),
         ))
+    }
+
+    /// The line of handshake facts when one changed since the last line,
+    /// else none: per family the connections opened, SYNs sent again,
+    /// connections answered (and those that needed a retry), refused by a
+    /// reset and dropped from the table unanswered; QUIC datagrams each
+    /// way; IP frames each way. Counts only, no address.
+    pub fn handshakes_line(&mut self) -> Option<String> {
+        if !core::mem::take(&mut self.handshakes_changed) {
+            return None;
+        }
+        let pending = |v6: bool| {
+            self.followed
+                .iter()
+                .filter(|h| h.v6 == v6 && !h.done)
+                .count()
+        };
+        let family = |h: Handshakes, q: Quic, pending: usize| {
+            format!(
+                "opened={} retried={} answered={} answered_after_retry={} refused={} \
+                 unanswered={} waiting={} quic out={} in={}",
+                h.opened,
+                h.retried,
+                h.answered,
+                h.answered_after_retry,
+                h.refused,
+                h.unanswered,
+                pending,
+                q.out,
+                q.back
+            )
+        };
+        Some(format!(
+            "v4 {} v6 {} frames out={} in={}",
+            family(self.handshakes[0], self.quic[0], pending(false)),
+            family(self.handshakes[1], self.quic[1], pending(true)),
+            self.frames_out,
+            self.frames_in,
+        ))
+    }
+
+    /// A SYN the guest sent to port 443: a new connection, or a retry of
+    /// one no answer came for.
+    fn syn(&mut self, packet: &Packet<'_>, ports: (u16, u16)) {
+        self.handshakes_changed = true;
+        let family = usize::from(packet.v6);
+        if let Some(followed) = self.followed.iter_mut().find(|h| {
+            h.guest == packet.source && h.server == packet.destination && h.ports == ports
+        }) {
+            if !followed.done {
+                followed.syns = followed.syns.saturating_add(1);
+                self.handshakes[family].retried += 1;
+                return;
+            }
+            // The guest reused the endpoints of a finished connection.
+            *followed = Handshake {
+                syns: 1,
+                done: false,
+                ..*followed
+            };
+            self.handshakes[family].opened += 1;
+            return;
+        }
+        self.handshakes[family].opened += 1;
+        let handshake = Handshake {
+            guest: packet.source,
+            server: packet.destination,
+            ports,
+            v6: packet.v6,
+            syns: 1,
+            done: false,
+        };
+        if self.followed.len() < HANDSHAKES {
+            self.followed.push(handshake);
+        } else {
+            let replaced = core::mem::replace(&mut self.followed[self.next_followed], handshake);
+            if !replaced.done {
+                self.handshakes[usize::from(replaced.v6)].unanswered += 1;
+            }
+            self.next_followed = (self.next_followed + 1) % HANDSHAKES;
+        }
+    }
+
+    /// A SYN-ACK or reset from port 443 for a connection the guest opened,
+    /// by its guest-side `ports`.
+    fn answer(&mut self, packet: &Packet<'_>, ports: (u16, u16), reset: bool) {
+        let Some(followed) = self.followed.iter_mut().find(|h| {
+            h.guest == packet.destination && h.server == packet.source && h.ports == ports
+        }) else {
+            return;
+        };
+        if followed.done {
+            return;
+        }
+        followed.done = true;
+        self.handshakes_changed = true;
+        let counts = &mut self.handshakes[usize::from(followed.v6)];
+        if reset {
+            counts.refused += 1;
+        } else {
+            counts.answered += 1;
+            counts.answered_after_retry += u64::from(followed.syns > 1);
+        }
     }
 
     /// A lookup's reply: answered, empty or failed, and the addresses an
@@ -317,6 +487,7 @@ fn packet(frame: &[u8]) -> Option<Packet<'_>> {
                 return None;
             }
             Some(Packet {
+                v6: false,
                 source: v4_mapped(ip.get(12..16)?),
                 destination: v4_mapped(ip.get(16..20)?),
                 protocol: ip[9],
@@ -326,6 +497,7 @@ fn packet(frame: &[u8]) -> Option<Packet<'_>> {
         [0x86, 0xdd] => {
             let length = usize::from(u16::from_be_bytes([*ip.get(4)?, *ip.get(5)?]));
             Some(Packet {
+                v6: true,
                 source: ip.get(8..24)?.try_into().ok()?,
                 destination: ip.get(24..40)?.try_into().ok()?,
                 protocol: *ip.get(6)?,

@@ -2393,10 +2393,16 @@ impl GuestNetwork {
         // accepted or reset, TLS stopped with an alert, and its clock
         // against a time server's. Counts and codes only, no name or
         // address.
-        if self.facts_reports.is_multiple_of(SILENT_REPORTS)
-            && let Some(line) = self.facts.line()
-        {
-            output::arguments(format_args!("GUEST NETWORK facts {line}\n"));
+        if self.facts_reports.is_multiple_of(SILENT_REPORTS) {
+            if let Some(line) = self.facts.line() {
+                output::arguments(format_args!("GUEST NETWORK facts {line}\n"));
+            }
+            // Every HTTPS handshake, followed per connection: retries tell
+            // lost frames from refusing servers, and the frames each way
+            // tell a stalled receive path from a stalled send path.
+            if let Some(line) = self.facts.handshakes_line() {
+                output::arguments(format_args!("GUEST NETWORK handshakes {line}\n"));
+            }
         }
         self.facts_reports = self.facts_reports.wrapping_add(1);
         // A guest DHCP client that went unanswered: what it sent and what

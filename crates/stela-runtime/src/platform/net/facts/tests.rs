@@ -264,3 +264,60 @@ fn truncated_frames_are_passed_over() {
         }
     }
 }
+
+fn ipv6(protocol: u8, source: [u8; 16], destination: [u8; 16], payload: &[u8]) -> Vec<u8> {
+    let mut frame = vec![0u8; 12];
+    frame.extend_from_slice(&[0x86, 0xdd]);
+    let mut header = vec![0x60, 0, 0, 0];
+    header.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    header.extend_from_slice(&[protocol, 64]);
+    header.extend_from_slice(&source);
+    header.extend_from_slice(&destination);
+    frame.extend_from_slice(&header);
+    frame.extend_from_slice(payload);
+    frame
+}
+
+#[test]
+fn handshakes_tell_retries_refusals_and_answers_apart_by_family() {
+    let mut facts = Facts::default();
+    assert_eq!(facts.handshakes_line(), None);
+    let (guest, server) = ([192, 168, 1, 20], [93, 184, 216, 34]);
+    // One IPv4 connection answered after a retry, one refused.
+    facts.outbound(&ipv4(6, guest, server, &tcp(50000, 443, 0x02, &[])));
+    facts.outbound(&ipv4(6, guest, server, &tcp(50000, 443, 0x02, &[])));
+    facts.inbound(&ipv4(6, server, guest, &tcp(443, 50000, 0x12, &[])));
+    facts.outbound(&ipv4(6, guest, server, &tcp(50001, 443, 0x02, &[])));
+    facts.inbound(&ipv4(6, server, guest, &tcp(443, 50001, 0x14, &[])));
+    // A reset after the handshake is no refusal.
+    facts.inbound(&ipv4(6, server, guest, &tcp(443, 50000, 0x04, &[])));
+    // One IPv6 connection never answered, and QUIC out with nothing back.
+    let (guest6, server6) = ([0x20; 16], [0x26; 16]);
+    facts.outbound(&ipv6(6, guest6, server6, &tcp(50002, 443, 0x02, &[])));
+    facts.outbound(&ipv6(6, guest6, server6, &tcp(50002, 443, 0x02, &[])));
+    facts.outbound(&ipv6(17, guest6, server6, &udp(50003, 443, &[0; 8])));
+    let line = facts.handshakes_line().expect("a line");
+    assert_eq!(
+        line,
+        "v4 opened=2 retried=1 answered=1 answered_after_retry=1 refused=1 unanswered=0 \
+         waiting=0 quic out=0 in=0 \
+         v6 opened=1 retried=1 answered=0 answered_after_retry=0 refused=0 unanswered=0 \
+         waiting=1 quic out=1 in=0 frames out=6 in=3"
+    );
+    assert_eq!(facts.handshakes_line(), None);
+}
+
+#[test]
+fn a_connection_replaced_unanswered_is_counted() {
+    let mut facts = Facts::default();
+    let (guest, server) = ([10, 0, 0, 2], [1, 1, 1, 1]);
+    for port in 0..=HANDSHAKES as u16 {
+        facts.outbound(&ipv4(6, guest, server, &tcp(40000 + port, 443, 0x02, &[])));
+    }
+    let line = facts.handshakes_line().expect("a line");
+    assert!(
+        line.starts_with("v4 opened=129 retried=0 answered=0"),
+        "{line}"
+    );
+    assert!(line.contains("unanswered=1 waiting=128"), "{line}");
+}
