@@ -514,6 +514,20 @@ fn a_shipped_image_never_takes_the_memory_cap() {
     assert!(refused.starts_with("STELA_VRAM_CAP_MIB holds"), "{refused}");
 }
 
+/// `STELA_NATIVE_PROFILE` builds a profiling test image; an image that ships
+/// stops instead of carrying the profile.
+#[test]
+fn a_shipped_image_never_takes_the_native_profile() {
+    assert!(!native_profile(false, false).unwrap());
+    assert!(!native_profile(false, true).unwrap());
+    assert!(native_profile(true, false).unwrap());
+    let refused = native_profile(true, true).unwrap_err().to_string();
+    assert!(
+        refused.starts_with("STELA_NATIVE_PROFILE builds"),
+        "{refused}"
+    );
+}
+
 #[test]
 fn the_host_vfct_goes_to_the_run_only_when_it_holds_a_lent_gpus_video_bios() {
     // The fixed part, then a zero-length image, then 1002:13c0's.

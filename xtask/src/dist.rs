@@ -11,6 +11,10 @@ pub fn run() -> Result<()> {
         std::env::var_os(crate::boot::VRAM_CAP_VARIABLE).is_some(),
         true,
     )?;
+    crate::boot::native_profile(
+        std::env::var_os(crate::boot::NATIVE_PROFILE_VARIABLE).is_some(),
+        true,
+    )?;
     crate::preflight::run()?;
     crate::gpu::fetch::fetch(false)?;
     let built = crate::boot::build(true)?;

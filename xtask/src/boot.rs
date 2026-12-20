@@ -574,6 +574,22 @@ pub(crate) fn deploy_image(built: &Path, output: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The variable that builds a test image with the `native-profile` feature:
+/// sampled timing of the native host's rounds on the boot processor, logged
+/// with each heartbeat as `NATIVE PROFILE`, `NATIVE WORK` and `NATIVE WORD`.
+pub const NATIVE_PROFILE_VARIABLE: &str = "STELA_NATIVE_PROFILE";
+
+/// Whether a build takes `native-profile`: when [`NATIVE_PROFILE_VARIABLE`]
+/// is `set`, never for an image that ships (`shipped`), which stops instead.
+pub fn native_profile(set: bool, shipped: bool) -> Result<bool> {
+    if set && shipped {
+        anyhow::bail!(
+            "{NATIVE_PROFILE_VARIABLE} builds a profiling test image; unset it to build an image that ships"
+        );
+    }
+    Ok(set)
+}
+
 /// The variable that holds a test build's Metal device to that many MiB of
 /// device memory (the `vram-cap` feature).
 pub const VRAM_CAP_VARIABLE: &str = "STELA_VRAM_CAP_MIB";
@@ -609,6 +625,13 @@ fn build_with_diagnostics(release: bool, diagnostics: bool, gpu: Gpu) -> Result<
         crate::tools::release_build(),
     )? {
         command.args(["--features", "vram-cap"]);
+    }
+    // A test build that times where the native host spends its rounds.
+    if native_profile(
+        std::env::var_os(NATIVE_PROFILE_VARIABLE).is_some(),
+        crate::tools::release_build(),
+    )? {
+        command.args(["--features", "native-profile"]);
     }
     if release {
         command.arg("--release");
