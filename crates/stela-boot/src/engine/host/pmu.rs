@@ -41,7 +41,15 @@
 //! speculation). Other AMD families count cycles,
 //! instructions and mispredicts. Intel counts the architectural events
 //! CPUID leaf 0Ah reports (cycles, instructions, mispredicted branches, LLC
-//! misses); the rest are unsupported there, said once.
+//! misses). Skylake-family client cores (family 6, models 4Eh, 5Eh, 8Eh,
+//! 9Eh, A5h, A6h: Skylake to Comet Lake, Kaby Lake R among them) also
+//! count, from the SDM's event list for them, ICACHE_64B.IFTAG_MISS
+//! (83h/02h, `icmiss`), ITLB_MISSES.WALK_COMPLETED (85h/0Eh, `itlbw`) and
+//! STLB_HIT (85h/20h, `itlbh`), DTLB_LOAD_MISSES.WALK_COMPLETED (08h/0Eh,
+//! `dtlbw`), IDQ_UOPS_NOT_DELIVERED.CORE (9Ch/01h, `feslot`: issue slots
+//! the front end left empty, 4 per cycle) and UOPS_RETIRED.RETIRE_SLOTS
+//! (C2h/02h, `retops`), in pairs beside cycles and instructions; other
+//! Intel cores count the architectural events only, said once.
 use super::super::interrupts::Frame;
 use crate::output;
 use alloc::{boxed::Box, format, string::String, vec::Vec};
@@ -295,6 +303,28 @@ const CYCLES_INTEL: Event = event("cyc", 0x3c, 0);
 const INSTRUCTIONS_INTEL: Event = event("ins", 0xc0, 0);
 const MISPREDICTS_INTEL: Event = event("brmisp", 0xc5, 0);
 const LLC_MISSES_INTEL: Event = event("llcmiss", 0x2e, 0x41);
+/// Skylake-family client cores' model events, in the pairs their four
+/// general counters take beside cycles and instructions: fetch (instruction
+/// cache tag misses, ITLB walks), translation (STLB hits for instructions,
+/// DTLB load walks) and issue (slots the front end left empty, retired
+/// slots); the architectural pair follows them.
+const SKYLAKE: [Event; 6] = [
+    event("icmiss", 0x83, 0x02),
+    event("itlbw", 0x85, 0x0e),
+    event("itlbh", 0x85, 0x20),
+    event("dtlbw", 0x08, 0x0e),
+    event("feslot", 0x9c, 0x01),
+    event("retops", 0xc2, 0x02),
+];
+
+/// Whether this Intel core is a Skylake-family client core
+/// ([`SKYLAKE`]): family 6, display model 4Eh, 5Eh, 8Eh, 9Eh, A5h or A6h.
+fn skylake_client() -> bool {
+    let eax = __cpuid(1).eax;
+    let family = (eax >> 8) & 0xf;
+    let model = ((eax >> 4) & 0xf) | (((eax >> 16) & 0xf) << 4);
+    family == 6 && matches!(model, 0x4e | 0x5e | 0x8e | 0x9e | 0xa5 | 0xa6)
+}
 
 /// How this core's counters are reached, and what they count.
 struct Layout {
@@ -378,6 +408,11 @@ fn layout() -> Option<Layout> {
             }
         }
         let mut rotating = Vec::new();
+        // The model events need both general counters a set leaves free.
+        let skylake = skylake_client() && counters >= fixed.len() + 2;
+        if skylake {
+            rotating.extend(SKYLAKE);
+        }
         for (bit, event) in [(6, MISPREDICTS_INTEL), (4, LLC_MISSES_INTEL)] {
             if available(bit) {
                 rotating.push(event);
@@ -392,7 +427,12 @@ fn layout() -> Option<Layout> {
             fixed,
             rotating,
             described: format!(
-                "Intel perfmon v{version} counters={counters}; instruction cache, ITLB, DTLB and L2 events unsupported"
+                "Intel perfmon v{version} counters={counters}{}",
+                if skylake {
+                    "; Skylake-family events icmiss itlbw itlbh dtlbw feslot retops"
+                } else {
+                    "; instruction cache, ITLB, DTLB and L2 events unsupported"
+                }
             ),
         })
     } else {
