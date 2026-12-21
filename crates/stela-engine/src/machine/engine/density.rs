@@ -110,3 +110,98 @@ fn chain_dump() {
 fn hex_of(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
+
+/// Host bytes per guest instruction of the raw code `EXPANSION_IN` names,
+/// compiled block by block from `EXPANSION_BASE` (hex), once with EL0's
+/// one-sided range check and once with EL1's two-sided one: to
+/// `EXPANSION_OUT`, a line per instruction (`el word hot`, its hot bytes
+/// from the source map) and a line per block (`block el pc guest hot tail
+/// cold`).
+#[test]
+#[ignore = "manual: opt-in"]
+fn kernel_expansion() {
+    use std::io::Write;
+    let input = std::fs::read(std::env::var("EXPANSION_IN").expect("EXPANSION_IN")).expect("in");
+    let base = u64::from_str_radix(
+        &std::env::var("EXPANSION_BASE").unwrap_or_else(|_| "fffffe0010000000".into()),
+        16,
+    )
+    .expect("hex base");
+    let mut out =
+        std::fs::File::create(std::env::var("EXPANSION_OUT").expect("EXPANSION_OUT")).expect("out");
+    let chip = crate::machine::test_chip();
+    for el in [0u8, 1] {
+        let checks = MemoryChecks::system(true, false, true, false)
+            .with_range(RangeCheck::four_level(4).one_sided(el == 0));
+        let system = NativeSystem {
+            exclusive: true,
+            pointer: Some(super::pointer::CELLS),
+            self_loops: true,
+            ..NativeSystem::NONE
+        };
+        let preparation = Preparation::new(
+            chip,
+            Arc::new(chip.admit_table(0).expect("admit table")),
+            TargetCpu::detect(),
+            true,
+            checks,
+            None,
+            system,
+        );
+        let mut at = 0usize;
+        while at + 4 <= input.len() {
+            let pc = base + at as u64;
+            let page_end = ((pc | 0xfff) + 1 - base) as usize;
+            let end = page_end.min(input.len());
+            let mut window = input[at..end].to_vec();
+            preparation.admit(&mut window);
+            let Some(Ok(Prepared::Block { compiled, .. })) =
+                preparation.prepare_window(&window, pc, end - at, true)
+            else {
+                writeln!(out, "refused {el} {pc:x}").expect("written");
+                at += 4;
+                continue;
+            };
+            let code = compiled.native.x86_64_code.len();
+            let (cold_start, cold_end) = compiled.cold;
+            let hot_end = if cold_end > cold_start {
+                cold_start as usize
+            } else {
+                code
+            };
+            let map = &compiled.native.source_map;
+            for (index, (guest, offset)) in map.iter().enumerate() {
+                let next = map.get(index + 1).map_or(hot_end, |(_, next)| *next);
+                let word_at = (guest.0 - base) as usize;
+                let word =
+                    u32::from_le_bytes(input[word_at..word_at + 4].try_into().expect("word"));
+                writeln!(out, "{el} {word:08x} {}", next.saturating_sub(*offset)).expect("written");
+            }
+            if el == 1
+                && std::env::var("EXPANSION_DUMP")
+                    .is_ok_and(|dump| dump == "all" || dump == format!("{pc:x}"))
+            {
+                let points: Vec<String> =
+                    map.iter().map(|(_, offset)| format!("{offset}")).collect();
+                writeln!(
+                    out,
+                    "dump {pc:x} {} {}",
+                    points.join(","),
+                    hex_of(&compiled.native.x86_64_code)
+                )
+                .expect("written");
+            }
+            let tail = map
+                .last()
+                .map_or(0, |(_, offset)| hot_end.saturating_sub(*offset));
+            writeln!(
+                out,
+                "block {el} {pc:x} {} {hot_end} {tail} {}",
+                compiled.source_bytes / 4,
+                code - hot_end
+            )
+            .expect("written");
+            at += compiled.source_bytes.max(4);
+        }
+    }
+}
