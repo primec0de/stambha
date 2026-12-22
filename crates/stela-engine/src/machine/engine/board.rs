@@ -13,7 +13,8 @@
 //!   grace passed; until then new numbers are given instead.
 //! - The stamped cells of the block table, held back the same way
 //!   ([`Cache::free_stamped_passed`]); until then hot exits keep their cell
-//!   tails.
+//!   tails. One whose entry changed is live again only once a grace passed
+//!   ([`Cache::settle_changed_cells`]).
 //! - [`Records`]: a record per slot that every PE reads without a lock.
 //!
 //! - [`Board`]: what `parallel::Hub` keeps of these for its PEs.
@@ -41,7 +42,12 @@ use super::{
     recovery::CodeRecovery,
 };
 use crate::platform::sync::{Mutex, MutexGuard};
-use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
+use alloc::{
+    boxed::Box,
+    collections::{BTreeSet, VecDeque},
+    sync::Arc,
+    vec::Vec,
+};
 use core::cell::UnsafeCell;
 use core::sync::atomic::{
     AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence,
@@ -402,6 +408,12 @@ pub(super) struct Cache {
     /// Stamped cells released before each snapshot, oldest first: free
     /// again once it passed ([`Self::free_stamped_passed`]).
     pub(super) stamped_limbo: VecDeque<(Snapshot, Vec<u32>)>,
+    /// The end of the last era of stamped cells' changes, until its grace
+    /// passed ([`Self::settle_changed_cells`]).
+    pub(super) changes_ended: Option<(Snapshot, u64)>,
+    /// Stamped cells of hot exits that wait for that grace to be live
+    /// again: promotion steps try them without further samples.
+    pub(super) reviving: BTreeSet<u32>,
 }
 
 /// What a shard of a board's pages ([`super::block_index::shard_of`])
@@ -781,6 +793,35 @@ impl Cache {
             targets_raced: 0,
             table_retired: None,
             stamped_limbo: VecDeque::new(),
+            changes_ended: None,
+            reviving: BTreeSet::new(),
+        }
+    }
+
+    /// Settle the stamped cells' changes that `grace` passed since, and
+    /// begin a grace for those after them: a PE in a stamping cell probe
+    /// may have read a cell's entry before its change, and would stamp the
+    /// cell for the new one were it live again. One snapshot is out at a
+    /// time, whatever number of cells changed. `skip` is as for
+    /// [`Grace::passed`]. It only looks, and never waits, as its caller
+    /// holds the lock.
+    pub(super) fn settle_changed_cells(&mut self, grace: &Grace, skip: Option<usize>) {
+        loop {
+            if let Some((snapshot, era)) = &self.changes_ended {
+                if !grace.passed(snapshot, skip) {
+                    return;
+                }
+                self.targets.settle_changes(*era);
+            }
+            // The snapshot comes after every change of the era, as each was
+            // made under the lock.
+            self.changes_ended = self
+                .targets
+                .end_change_era()
+                .map(|era| (grace.snapshot(), era));
+            if self.changes_ended.is_none() {
+                return;
+            }
         }
     }
 

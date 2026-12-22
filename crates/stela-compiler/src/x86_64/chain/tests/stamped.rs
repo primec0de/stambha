@@ -740,6 +740,123 @@ fn a_cell_released_under_a_stalled_probe_vouches_for_no_other_exit() {
     }
 }
 
+/// A PE stalled in the stamping cell probe while another changes the
+/// cell's entry to a block of another key stamps it for neither: the cell
+/// is not live again before that PE's grace, whatever tail its exit has, so
+/// the transfer goes by this PE's own translation, as a cell probe's does. Live again
+/// at once, the cell would hold the first entry's stamp, by which the tail
+/// entered the second's block unchecked.
+#[test]
+fn a_cell_changed_under_a_stalled_probe_is_not_live_before_a_grace() {
+    let pc = 0x1_8000_0040_u64;
+    // The stalls of `a_cell_released_under_a_stalled_probe_vouches_for_no_other_exit`.
+    let [busy, word] = [META_BUSY, CELL_LIVE as u32].map(u32::to_le_bytes);
+    let checked = [0x41, 0xf7, 0xc3, busy[0], busy[1], busy[2], busy[3]];
+    let live = [0x83, 0xba, word[0], word[1], word[2], word[3], 0];
+    for (instruction, nth) in [(checked, 0), (live, 0), (live, 1)] {
+        let blocks = blocks();
+        let region = region();
+        let mut table = LookupTable::with_entries(MIN_LOOKUP_ENTRIES);
+        let mut itlb = LookupTable::itlb();
+        let cells = table.stamped_cells();
+        let stamps = table.new_stamps();
+        let context = CONTEXTS[0];
+        // This PE translates the page to the first entry's key.
+        itlb.insert(
+            itlb.page_slot(pc, context),
+            LookupEntry::page(pc & !0xfff, context, KEYS[0]),
+        );
+        let first = entry_of(&blocks, 1, pc, KEYS[0]);
+        let second = entry_of(&blocks, 2, pc, KEYS[1]);
+        table.insert(table.slot(pc, KEYS[0]), first);
+        table.link_hot_cell(0x1000, pc, Some(first)).unwrap();
+        let number = table.site_cell_number(0x1000).unwrap();
+        table.note_stamped(number);
+        tail(&region, &table, 0x1000, pc, Some(first), 2);
+        let mut control = Controlled {
+            control: ChainControl {
+                contexts: [context, CONTEXTS[1]],
+                table: table.address(),
+                itlb: itlb.address(),
+                masks: [table.mask(), itlb.mask()],
+                salts: [context, CONTEXTS[1]].map(|context| itlb.salt(context)),
+                stamps,
+                cells,
+                ..ChainControl::default()
+            },
+            account: Account::new(MAX_BUDGET),
+        };
+        let mut revived = None;
+        let mut change = || {
+            table.insert(table.slot(pc, KEYS[1]), second);
+            assert_eq!(table.site_cell(0x1000), Some(second));
+            revived = Some(table.revive_stamped(number, second));
+        };
+        let mut work = Meanwhile(&mut change);
+        stall(&region, instruction, nth, &mut work);
+        assert_eq!(run(&region, &mut control, pc), (0x7701, 99));
+        let revived = revived.expect("the probe stalled");
+        // The exit's transfer by a tail of the second entry.
+        put(
+            &region,
+            PROBES,
+            &lookup_dispatcher(0).expect("the probes, whole again"),
+        );
+        tail(&region, &table, 0x1000, pc, Some(second), 3);
+        control.account = Account::new(MAX_BUDGET);
+        // Through the table: the block of the key this PE translates to.
+        assert_eq!(
+            run(&region, &mut control, pc),
+            (0x7701, 99),
+            "entered a block of another key, stalled at {nth} of {instruction:x?}"
+        );
+        assert!(!revived, "live again before a grace");
+        // After the grace it is live, and still vouches for no key this PE
+        // does not translate to.
+        let era = table.end_change_era().expect("a change");
+        assert!(!table.revive_stamped(number, second));
+        table.settle_changes(era);
+        assert!(table.revive_stamped(number, second));
+        control.account = Account::new(MAX_BUDGET);
+        assert_eq!(run(&region, &mut control, pc), (0x7701, 99));
+        itlb.insert(
+            itlb.page_slot(pc, context),
+            LookupEntry::page(pc & !0xfff, context, KEYS[1]),
+        );
+        assert_eq!(run(&region, &mut control, pc), (0x7702, 99));
+    }
+}
+
+/// Each change of a stamped cell waits for a grace of its own: one that
+/// changes again, back to the entry it held even, is not live by an
+/// earlier change's grace.
+#[test]
+fn a_cell_that_changes_again_waits_again() {
+    let pc = 0x1_8000_0040_u64;
+    let blocks = blocks();
+    let mut table = LookupTable::with_entries(MIN_LOOKUP_ENTRIES);
+    table.stamped_cells();
+    let [first, second] = [0, 1].map(|at| entry_of(&blocks, at + 1, pc, KEYS[at]));
+    table.link_hot_cell(0x1000, pc, Some(first)).unwrap();
+    let number = table.site_cell_number(0x1000).unwrap();
+    table.note_stamped(number);
+    let change = |table: &mut LookupTable, entry: LookupEntry| {
+        table.insert(table.slot(pc, entry.key), entry);
+        assert_eq!(table.site_cell(0x1000), Some(entry));
+        assert!(!table.stamped_live(number));
+    };
+    change(&mut table, second);
+    let earlier = table.end_change_era().expect("a change");
+    assert_eq!(table.end_change_era(), None, "no change since");
+    change(&mut table, first);
+    change(&mut table, second);
+    table.settle_changes(earlier);
+    assert!(!table.change_settled(number) && !table.revive_stamped(number, second));
+    let later = table.end_change_era().expect("a change");
+    table.settle_changes(later);
+    assert!(table.revive_stamped(number, second) && table.stamped_live(number));
+}
+
 /// Every stamped cell's tail fits, whatever its number's displacement, the
 /// instructions it ran and how far its block is.
 #[test]

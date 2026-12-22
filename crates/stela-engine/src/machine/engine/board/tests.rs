@@ -608,6 +608,88 @@ fn slots_wait_in_limbo_and_never_block() {
 /// Every stamped cell but cell 0, which none holds.
 const STAMPED: usize = chain::STAMPED_CELLS - 1;
 
+/// Stamped cells change, and settle, while PEs enter, pass and leave their
+/// sections: none settles before every PE inside at its last change has
+/// left or passed since, and all do once they have.
+#[test]
+fn changed_cells_settle_only_after_a_grace_of_their_last_change() {
+    const PES: usize = 4;
+    const SITES: u64 = 64;
+    let mut seed = 0x9e37_79b9_7f4a_7c15;
+    let mut cache = Cache::new(LookupTable::with_entries(chain::MIN_LOOKUP_ENTRIES));
+    let grace = Grace::new(PES);
+    let mut inside = [false; PES];
+    let mut left = [0u64; PES];
+    let pc = |site: u64| 0x1_0000_0000 + 4 * site;
+    cache.targets.stamped_cells();
+    let cells: Vec<u32> = (0..SITES)
+        .map(|site| {
+            cache.targets.link_hot_cell(site, pc(site), None).unwrap();
+            cache.targets.site_cell_number(site).unwrap()
+        })
+        .collect();
+    cache.settle_changed_cells(&grace, None);
+    // The PEs inside at each cell's last change, and their counts.
+    let mut watched: Vec<Vec<(usize, u64)>> = vec![Vec::new(); SITES as usize];
+    let (mut waited, mut settled) = (0, 0);
+    for round in 0..60_000u64 {
+        match next(&mut seed) % 8 {
+            0 | 1 => {
+                let pe = next(&mut seed) as usize % PES;
+                match (inside[pe], next(&mut seed) % 2) {
+                    (false, _) => grace.enter(pe),
+                    (true, 0) => grace.pass(pe),
+                    (true, _) => grace.leave(pe),
+                }
+                match inside[pe] {
+                    false => inside[pe] = true,
+                    true => {
+                        inside[pe] = grace.inside(pe);
+                        left[pe] += 1;
+                    }
+                }
+            }
+            2..=4 => {
+                let site = next(&mut seed) % SITES;
+                let key = 1 << 12 | (next(&mut seed) % 2) << 13;
+                let entry = chain::LookupEntry {
+                    pc: pc(site),
+                    key,
+                    entry: 0x1000 + round,
+                    ..chain::LookupEntry::default()
+                };
+                let slot = cache.targets.slot(entry.pc, key);
+                cache.targets.insert(slot, entry);
+                assert_eq!(cache.targets.site_cell(site), Some(entry));
+                watched[site as usize] = (0..PES)
+                    .filter(|&pe| inside[pe])
+                    .map(|pe| (pe, left[pe]))
+                    .collect();
+            }
+            _ => cache.settle_changed_cells(&grace, None),
+        }
+        for (cell, watched) in cells.iter().zip(&watched) {
+            let may_stamp = watched.iter().find(|&&(pe, then)| left[pe] == then);
+            match cache.targets.change_settled(*cell) {
+                true => {
+                    assert_eq!(may_stamp, None, "a PE may still stamp cell {cell}");
+                    settled += 1;
+                }
+                false => waited += 1,
+            }
+        }
+    }
+    assert!(waited > 10_000 && settled > 10_000, "{waited}, {settled}");
+    for (pe, inside) in inside.into_iter().enumerate() {
+        if inside {
+            grace.leave(pe);
+        }
+    }
+    cache.settle_changed_cells(&grace, None);
+    assert!(cells.iter().all(|&cell| cache.targets.change_settled(cell)));
+    assert!(cache.changes_ended.is_none());
+}
+
 /// The stamped cells of `cache`: held, released, waiting for a grace and
 /// free.
 fn stamped_cells(cache: &Cache) -> [usize; 4] {

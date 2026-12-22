@@ -1348,6 +1348,41 @@ struct CellNote {
 const _: () = assert!(size_of::<CellNote>() == 16);
 const NOTE_BTYPE_SHIFT: u32 = 24;
 
+/// The era of each stamped cell's last change. The caller ends an era
+/// ([`LookupTable::end_change_era`]) and says when no core is in code that
+/// read a cell before then ([`LookupTable::settle_changes`]), so one grace
+/// serves every change of an era, and a cell that changes again waits
+/// again, even for an entry it held before.
+struct CellChanges {
+    /// By cell number: 0 for a cell that never changed.
+    last: Box<[u64]>,
+    /// The era under way, and whether a cell changed in it.
+    era: u64,
+    changed: bool,
+    /// The last era settled.
+    settled: u64,
+}
+
+impl Default for CellChanges {
+    fn default() -> Self {
+        Self {
+            last: Box::default(),
+            era: 1,
+            changed: false,
+            settled: 0,
+        }
+    }
+}
+
+impl CellChanges {
+    fn note(&mut self, cell: u32) {
+        if let Some(last) = self.last.get_mut(cell as usize) {
+            *last = self.era;
+            self.changed = true;
+        }
+    }
+}
+
 /// A table of [`LookupEntry`]s in two-entry sets, by slot, and an index of
 /// the sets each group's entries are in. The block table
 /// ([`Self::new`], by [`lookup_slot`]) is grouped by frame: an IC IVAU or a
@@ -1405,6 +1440,9 @@ pub struct LookupTable {
     /// core's stamping probe may still be about to stamp: no exit takes one
     /// before the caller frees it ([`Self::take_released_stamped`]).
     released_stamped: Vec<u32>,
+    /// When each stamped cell's entry changed last, which its `live` word
+    /// waits on ([`Self::revive_stamped`]).
+    changes: CellChanges,
     /// The first cell of each chunk past the stamped ones by its address,
     /// which a cell probe's sample names ([`Self::sampled_link`]).
     chunks: BTreeMap<u64, u32>,
@@ -1497,6 +1535,7 @@ impl LookupTable {
             free_cells: Vec::new(),
             free_stamped: Vec::new(),
             released_stamped: Vec::new(),
+            changes: CellChanges::default(),
             chunks: BTreeMap::new(),
             cell_pcs: BTreeSet::new(),
             cell_frames: BTreeSet::new(),
@@ -1573,6 +1612,7 @@ impl LookupTable {
                 + self.free_stamped.capacity()
                 + self.released_stamped.capacity())
                 * size_of::<u32>()
+            + self.changes.last.len() * size_of::<u64>()
             + self.cell_links.capacity() * size_of::<CellNote>()
             + self.chunks.len() * 2 * size_of::<(u64, u32)>()
             + self.cell_counts.len() * size_of::<u32>()
@@ -1722,6 +1762,7 @@ impl LookupTable {
                 &self.cells,
                 &mut self.cell_frames,
                 &self.stamp_tables,
+                &mut self.changes,
                 cell,
                 empty,
             );
@@ -1834,6 +1875,7 @@ impl LookupTable {
             &self.cells,
             &mut self.cell_frames,
             &self.stamp_tables,
+            &mut self.changes,
             cell,
             entry,
         );
@@ -1896,6 +1938,7 @@ impl LookupTable {
                 &self.cells,
                 &mut self.cell_frames,
                 &self.stamp_tables,
+                &mut self.changes,
                 cell,
                 LookupEntry::default(),
             );
@@ -1953,6 +1996,7 @@ impl LookupTable {
             const _: () = assert!((STAMPED_CELLS * 4).is_multiple_of(size_of::<LookupEntry>()));
             let live = STAMPED_CELLS * 4 / size_of::<LookupEntry>();
             self.cells.push(Slots::zeroed(STAMPED_CELLS + live));
+            self.changes.last = vec![0; STAMPED_CELLS].into_boxed_slice();
             // Cell 0 is never held: no stamp is at the stamps' address.
             self.free_stamped.extend((1..STAMPED_CELLS as u32).rev());
         }
@@ -2058,12 +2102,14 @@ impl LookupTable {
     /// Set the `live` word of stamped cell `cell` again, for an exit whose
     /// patch point now jumps to a stamped tail of `entry`, the entry the
     /// cell holds: false, with the cell as it was, when it holds another,
-    /// holds none or is no exit's stamped cell. Every PE's stamps of the
-    /// cell are zero while the word is clear ([`stamp`]), so a stale tail
-    /// that a core is still in misses as before.
+    /// holds none, is no exit's stamped cell or changed too lately
+    /// ([`Self::change_settled`]). Every PE's stamps of the cell are zero
+    /// while the word is clear ([`stamp`]), so a stale tail that a core is
+    /// still in misses as before.
     pub fn revive_stamped(&mut self, cell: u32, entry: LookupEntry) -> bool {
         if entry.key == 0
             || !self.stamped.contains(&cell)
+            || !self.change_settled(cell)
             || Self::cell_slot(&self.cells, cell).load() != entry
         {
             return false;
@@ -2072,6 +2118,33 @@ impl LookupTable {
             .word(CELL_LIVE + 4 * cell as usize)
             .store(1, Ordering::Release);
         true
+    }
+
+    /// End the era of the stamped cells' changes under way, if any cell
+    /// changed in it: the era, for [`Self::settle_changes`].
+    pub fn end_change_era(&mut self) -> Option<u64> {
+        core::mem::take(&mut self.changes.changed).then(|| {
+            self.changes.era += 1;
+            self.changes.era - 1
+        })
+    }
+
+    /// No core is in code that read a cell before `era` ended
+    /// ([`Self::end_change_era`]).
+    pub fn settle_changes(&mut self, era: u64) {
+        debug_assert!(era < self.changes.era);
+        self.changes.settled = self.changes.settled.max(era);
+    }
+
+    /// Whether no core can still stamp stamped cell `cell` for an entry it
+    /// held before: a core that read one in the stamping cell probe may
+    /// stamp the cell later, and with the cell live again the stamp would
+    /// vouch for the new entry, whose key that core never translated to.
+    pub fn change_settled(&self, cell: u32) -> bool {
+        self.changes
+            .last
+            .get(cell as usize)
+            .is_some_and(|&last| last <= self.changes.settled)
     }
 
     /// How many exits have a stamped tail ([`Self::note_stamped`]).
@@ -2230,6 +2303,7 @@ impl LookupTable {
                     &self.cells,
                     &mut self.cell_frames,
                     &self.stamp_tables,
+                    &mut self.changes,
                     cell,
                     entry,
                 );
@@ -2425,6 +2499,7 @@ impl LookupTable {
                 &self.cells,
                 &mut self.cell_frames,
                 &self.stamp_tables,
+                &mut self.changes,
                 cell,
                 empty,
             );
@@ -2472,6 +2547,7 @@ impl LookupTable {
                     &self.cells,
                     &mut self.cell_frames,
                     &self.stamp_tables,
+                    &mut self.changes,
                     cell,
                     empty,
                 );
@@ -2540,6 +2616,7 @@ fn put_cell(
     cells: &[Slots],
     frames: &mut BTreeSet<(u64, u32)>,
     stamps: &[u64],
+    changes: &mut CellChanges,
     cell: u32,
     entry: LookupEntry,
 ) {
@@ -2562,6 +2639,7 @@ fn put_cell(
         live.store(0, Ordering::Relaxed);
     }
     held.store(entry);
+    changes.note(cell);
     if live.is_some() {
         for &table in stamps {
             let stamp = (table as usize + STAMP_BYTES * cell as usize) as *const [AtomicU64; 2];

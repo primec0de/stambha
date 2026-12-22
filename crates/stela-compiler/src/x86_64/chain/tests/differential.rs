@@ -565,6 +565,10 @@ fn differential(seed: u64, seen: &mut alloc::collections::BTreeSet<(usize, u8, u
                 if held.key != 0 && held.pc == cell_pc && held.targets & 1 << btype != 0 =>
             {
                 table.note_stamped(number);
+                // No other core runs these tails.
+                if let Some(era) = table.end_change_era() {
+                    table.settle_changes(era);
+                }
                 assert!(table.revive_stamped(number, held));
                 stamped_branch_tail(
                     at,

@@ -3685,6 +3685,55 @@ fn a_stamped_exit_whose_block_was_made_again_gets_a_tail_of_the_new_one() {
     // Live again: its samples relink it no more.
     sample(&mut machine);
     assert_eq!(machine.host.patches.len(), patches + 2);
+    // The block goes and is made again while another PE is inside its
+    // section, where it may be about to stamp the cell for the last one:
+    // the exit keeps the tail it has, whose transfers the cell probe takes.
+    machine.alone = board::Grace::new(1);
+    machine.alone.enter(0);
+    let remake = |machine: &mut Machine<FakeHost, NoDevices>| {
+        let slot = machine.code.cache().targets.site_cell(site).unwrap().entry as usize;
+        machine.evict_code(slot..slot + 1);
+        let Ok(Fetched::Block(again)) = machine.fetch_block(far, false) else {
+            panic!("a block of far");
+        };
+        machine.code.blocks[again].code.0 as u64
+    };
+    let waits = |machine: &Machine<FakeHost, NoDevices>, entry: u64| {
+        let cache = machine.code.cache();
+        let held = cache.targets.site_cell(site).expect("a cell");
+        assert_eq!((held.pc, held.entry), (far, entry));
+        assert!(!cache.targets.stamped_live(number));
+        assert!(cache.reviving.contains(&number));
+        assert_eq!(machine.host.patches.len(), patches + 2);
+    };
+    let entry = remake(&mut machine);
+    for _ in 0..3 {
+        sample(&mut machine);
+        waits(&machine, entry);
+    }
+    // Changed again, it waits for a grace after that.
+    let entry = remake(&mut machine);
+    machine.alone.pass(0);
+    machine.promote_hot_exits();
+    waits(&machine, entry);
+    // The step after it needs no sample.
+    machine.alone.pass(0);
+    machine.promote_hot_exits();
+    assert_eq!(machine.host.patches.len(), patches + 4);
+    let cache = machine.code.cache();
+    assert!(cache.targets.stamped_live(number) && cache.reviving.is_empty());
+    drop(cache);
+    // A cell whose exit goes while it waits is not tried again.
+    remake(&mut machine);
+    sample(&mut machine);
+    assert!(machine.code.cache().reviving.contains(&number));
+    machine.code.cache().targets.release_cells(site..=site);
+    for _ in 0..2 {
+        machine.alone.pass(0);
+        machine.promote_hot_exits();
+    }
+    assert!(machine.code.cache().reviving.is_empty());
+    assert_eq!(machine.host.patches.len(), patches + 4);
 }
 
 /// An exit to a block another address space compiled, in a page this one

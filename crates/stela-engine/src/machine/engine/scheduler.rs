@@ -1475,10 +1475,16 @@ impl<H: Host, D: Devices> Machine<H, D> {
     /// block went, and the cell took the entry of the block made again)
     /// sends every transfer from the stamped tail on to the cell probe,
     /// which no longer stamps it. Its samples give the exit a stamped tail
-    /// of the entry it holds now ([`Self::relink_stamped`]).
+    /// of the entry it holds now ([`Self::relink_stamped`]), once its last
+    /// change has its grace: until then its transfers keep the cell probe,
+    /// and the step after that grace relinks it without more samples
+    /// ([`Self::revive_settled`]).
     pub(super) fn promote_hot_exits(&mut self) {
         let code = Arc::clone(&self.code);
         let mut cache = code.cache_at(board::LockSite::Link);
+        let (grace, skip) = self.grace();
+        cache.settle_changed_cells(grace, skip);
+        self.revive_settled(&mut cache);
         let mut samples = core::mem::take(&mut self.cell_samples);
         self.statistics.cell_samples += samples.len() as u64;
         for &address in &samples {
@@ -1486,7 +1492,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
                 continue;
             };
             let stamped = (cell as usize) < chain::STAMPED_CELLS;
-            if stamped && cache.targets.stamped_live(cell) {
+            if stamped && (cache.targets.stamped_live(cell) || cache.reviving.contains(&cell)) {
                 continue;
             }
             let count = self.sampled_exits.entry(link.site).or_insert(0);
@@ -1507,7 +1513,12 @@ impl<H: Host, D: Devices> Machine<H, D> {
                 continue;
             }
             if stamped {
-                self.relink_stamped(&mut cache, cell, link, held);
+                match cache.targets.change_settled(cell) {
+                    true => self.relink_stamped(&mut cache, cell, link, held),
+                    false => {
+                        cache.reviving.insert(cell);
+                    }
+                }
                 continue;
             }
             if !cache.targets.has_free_stamped() {
@@ -1539,6 +1550,36 @@ impl<H: Host, D: Devices> Machine<H, D> {
         self.statistics.cells_empty = cache.targets.cells_empty() as u64;
     }
 
+    /// Relink the hot exits whose stamped cells waited for the grace of
+    /// their last change ([`board::Cache::reviving`]) and have it. One that
+    /// changed again waits on; one whose exit went, or that holds no entry
+    /// its exit may enter, is left to later samples.
+    fn revive_settled(&mut self, cache: &mut board::Cache) {
+        let settled: Vec<u32> = cache
+            .reviving
+            .iter()
+            .copied()
+            .filter(|&cell| cache.targets.change_settled(cell))
+            .collect();
+        for cell in settled {
+            cache.reviving.remove(&cell);
+            let address = cache.targets.cell_address(cell);
+            let Some((_, link)) = cache.targets.sampled_link(address) else {
+                continue;
+            };
+            let held = cache.targets.site_cell(link.site).filter(|held| {
+                held.pc == link.pc
+                    && held.key != 0
+                    && (link.btype == 0 || held.targets & 1 << link.btype != 0)
+            });
+            if let Some(held) = held
+                && !cache.targets.stamped_live(cell)
+            {
+                self.relink_stamped(cache, cell, link, held);
+            }
+        }
+    }
+
     /// Give the hot exit of `link`, whose stamped cell `cell` holds `held`,
     /// an entry other than the one its stamped tail jumps to, a stamped
     /// tail of `held` in the same cell, its patch point's jump to it, and
@@ -1546,7 +1587,9 @@ impl<H: Host, D: Devices> Machine<H, D> {
     /// ([`chain::LookupTable::revive_stamped`]). The cell keeps its number,
     /// so no other exit's tail names it; its stamps stay zero until the
     /// word is set, after the jump, so a core still in the old tail misses
-    /// to the cell probe as it did. A tail that cannot be made leaves the
+    /// to the cell probe as it did. The cell's last change has its grace
+    /// ([`board::Cache::settle_changed_cells`]), so no core stamps it for
+    /// an entry before `held`. A tail that cannot be made leaves the
     /// exit as it was.
     fn relink_stamped(
         &mut self,
