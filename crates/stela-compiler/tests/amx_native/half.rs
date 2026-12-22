@@ -201,6 +201,49 @@ fn vecfp_half_matches_the_model_over_every_x() {
     }
 }
 
+/// `vecfp` f16 rows with every lane written, which AVX2 hosts take a path of
+/// their own for: every X and Y offset (those past 448 wrap), every Y lane
+/// broadcast, every Z row and the ignored bit 37, adding and subtracting,
+/// each on every F16C path in every generation.
+#[test]
+fn vecfp_half_whole_rows_match_at_every_offset_lane_and_row() {
+    let mut random = Random(0x428a_2f98_d728_ae22);
+    let tiers = harness::tiers();
+    let paths: Vec<&Paths> = tiers.iter().filter(|paths| paths.f16c).collect();
+    assert!(!paths.is_empty(), "no F16C path ran");
+    for offset in 0..512u64 {
+        let registers = harness::fill(&mut random);
+        let bits = random.next();
+        let other = bits % 512;
+        for (x, y) in [(offset, other), (other, offset)] {
+            for lanes in [0, 1 << 6 | offset % 32] {
+                let operand = 2 << 42
+                    | (bits >> 9 & 1) << 47
+                    | (bits >> 10 & 1) << 37
+                    | lanes << 32
+                    | (offset * 5 % 64) << 20
+                    | x << 10
+                    | y;
+                for paths in &paths {
+                    for generation in GENERATIONS {
+                        assert!(
+                            check(
+                                &native,
+                                paths,
+                                generation,
+                                &registers,
+                                AmxOperation::VectorFloat,
+                                operand
+                            ),
+                            "{paths:?} {generation:?} {operand:#x} left to the model"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The fused-operation operands, mostly with bits 29:27 clear.
 fn half_operand(random: &mut Random) -> u64 {
     let mut operand = harness::operand(random);

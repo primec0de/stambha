@@ -212,7 +212,10 @@ mod x86 {
     //! blocks) and declares the SysV clobbers, which on the soft-float
     //! target name registers its own code never uses.
     use super::{Fused, Native, ROW_BYTES, Tier, VECTOR, X_HALF, Y_HALF, write_mask};
-    use crate::amx::{AmxOperation, AmxRegisters, Generation, model};
+    use crate::amx::{
+        AmxOperation, AmxRegisters, Generation, model,
+        state::{pool_row, pool_row_in_place},
+    };
     use core::arch::asm;
 
     type Row = [u8; ROW_BYTES];
@@ -1341,6 +1344,13 @@ mod x86 {
         registers: &mut AmxRegisters,
         operand: u64,
     ) -> bool {
+        if native.f16c
+            && native.avx2
+            && native.tier != Tier::Avx512
+            && whole_half_row(registers, operand)
+        {
+            return true;
+        }
         // The model ignores bit 37, which would otherwise join the lane field.
         let mut operand = operand & !(1 << 37);
         let mode = float_mode(operand);
@@ -1450,6 +1460,53 @@ mod x86 {
                 vector_row(native, registers, operand, x, y, shape);
                 z_row += z_step;
             }
+            leave(saved);
+        }
+        true
+    }
+
+    /// The fields of `vecfp` that [`whole_half_row`] takes at one value: bits
+    /// 56:54, an indexed load (53), the mode's bits above its lowest
+    /// (52:48), the type (45:42), multiple rows (31) and the shuffles (30:27).
+    const WHOLE_FIELDS: u64 = 0x1ff << 48 | 0xf << 42 | 0x1f << 27;
+    /// f16 lanes, and every other field of [`WHOLE_FIELDS`] clear.
+    const WHOLE_HALVES: u64 = 2 << 42;
+
+    /// `vecfp` in the shape most of a machine's AMX work has: `z ± x*y` on
+    /// one row of f16 lanes, all written, with Y's lanes or one of them in
+    /// every lane, on operands neither shuffled nor indexed. It decodes no
+    /// more than that takes, and reads X and Y in their pools unless they
+    /// wrap. `false`, with nothing changed, for any other operand.
+    fn whole_half_row(registers: &mut AmxRegisters, operand: u64) -> bool {
+        // Bit 37 is ignored, as the model does.
+        let lanes = (operand >> 32) & 0x1df;
+        let broadcast = lanes >> 6 == 1;
+        if operand & WHOLE_FIELDS != WHOLE_HALVES || !(lanes == 0 || broadcast) {
+            return false;
+        }
+        let AmxRegisters { x, y, z } = registers;
+        let (wrapped_x, wrapped_y);
+        let x = match pool_row_in_place(x, operand >> 10) {
+            Some(row) => row,
+            None => {
+                wrapped_x = pool_row(x, operand >> 10);
+                &wrapped_x
+            }
+        };
+        let y = match pool_row_in_place(y, operand) {
+            Some(row) => row,
+            None => {
+                wrapped_y = pool_row(y, operand);
+                &wrapped_y
+            }
+        };
+        let lane = broadcast.then_some((lanes & 0x1f) as usize);
+        let z = &mut z[(operand >> 20 & 63) as usize];
+        // SAFETY: the caller checked AVX2 and F16C; MXCSR is restored
+        // after.
+        unsafe {
+            let saved = enter();
+            whole_half_row_avx2(x, y, lane, z, operand >> 47 & 1 != 0);
             leave(saved);
         }
         true
@@ -2182,6 +2239,88 @@ mod x86 {
                 z = in(reg) z,
                 m = in(reg) mask.as_ptr(),
                 nan = in(reg) &raw const NAN_32,
+                subtract = in(reg) u32::from(subtract),
+                out("rax") _,
+                clobber_abi("sysv64"),
+                options(nostack),
+            );
+        }
+    }
+
+    /// [`fused_half_row_avx2`] with every lane written, so without its
+    /// blend, adding to `z` itself; Y's `lane`, where one is named, is
+    /// converted once for every step.
+    ///
+    /// # Safety
+    /// AVX2 and F16C exist; MXCSR holds the AMX environment; `lane` is below
+    /// 32.
+    unsafe fn whole_half_row_avx2(
+        x: &Row,
+        y: &Row,
+        lane: Option<usize>,
+        z: &mut Row,
+        subtract: bool,
+    ) {
+        // SAFETY: three live 64-byte rows, and the lane's two bytes in Y; the
+        // caller's contract.
+        unsafe {
+            asm!(
+                // ymm10 = 1, ymm12 = the default NaN, ymm13 = the product's
+                // sign flip, ymm14 = 0, in each lane.
+                "vpcmpeqd ymm10, ymm10, ymm10",
+                "vpslld ymm13, ymm10, 31",
+                "vpsrld ymm10, ymm10, 31",
+                "vbroadcastss ymm12, dword ptr [{nan}]",
+                "vpxor xmm14, xmm14, xmm14",
+                "test {subtract:e}, {subtract:e}",
+                "jnz 2f",
+                "vmovdqa ymm13, ymm14",
+                "2:",
+                "xor eax, eax",
+                "test {broadcast:e}, {broadcast:e}",
+                "jz 3f",
+                "vpbroadcastw xmm1, word ptr [{y}]",
+                "vcvtph2ps ymm1, xmm1",
+                "3:",
+                "test {broadcast:e}, {broadcast:e}",
+                "jnz 4f",
+                "vcvtph2ps ymm1, xmmword ptr [{y} + rax]",
+                "4:",
+                "vcvtph2ps ymm0, xmmword ptr [{x} + rax]",
+                "vcvtph2ps ymm2, xmmword ptr [{z} + rax]",
+                // p = x*y, exact; negated for z - x*y.
+                "vmulps ymm3, ymm0, ymm1",
+                "vxorps ymm3, ymm3, ymm13",
+                // s = p + z and its TwoSum error e.
+                "vaddps ymm4, ymm3, ymm2",
+                "vsubps ymm5, ymm4, ymm3",
+                "vsubps ymm6, ymm4, ymm5",
+                "vsubps ymm6, ymm3, ymm6",
+                "vsubps ymm7, ymm2, ymm5",
+                "vaddps ymm6, ymm6, ymm7",
+                // Inexact (ordered, nonzero e) and even: step toward s + e.
+                "vcmpps ymm7, ymm6, ymm14, 12",
+                "vpand ymm8, ymm4, ymm10",
+                "vpcmpeqd ymm8, ymm8, ymm14",
+                "vpand ymm7, ymm7, ymm8",
+                "vpxor ymm9, ymm4, ymm6",
+                "vpsrad ymm9, ymm9, 31",
+                "vpor ymm9, ymm9, ymm10",
+                "vpand ymm9, ymm9, ymm7",
+                "vpaddd ymm4, ymm4, ymm9",
+                // NaN sums become the default NaN.
+                "vcmpps ymm7, ymm4, ymm4, 3",
+                "vblendvps ymm4, ymm4, ymm12, ymm7",
+                "vcvtps2ph xmmword ptr [{z} + rax], ymm4, 0",
+                "add eax, 16",
+                "cmp eax, 64",
+                "jb 3b",
+                "vzeroupper",
+                x = in(reg) x.as_ptr(),
+                y = in(reg) y.as_ptr().add(2 * lane.unwrap_or(0)),
+                z = in(reg) z.as_mut_ptr(),
+                nan = in(reg) &raw const NAN_32,
+                broadcast = in(reg) u32::from(lane.is_some()),
                 subtract = in(reg) u32::from(subtract),
                 out("rax") _,
                 clobber_abi("sysv64"),

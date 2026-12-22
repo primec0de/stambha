@@ -68,12 +68,22 @@ impl core::fmt::Debug for AmxRegisters {
 /// even for no bytes. A row that wraps is read byte by byte, for the same
 /// reason.
 pub(crate) fn pool_row(pool: &[[u8; ROW_BYTES]; 8], offset: u64) -> [u8; ROW_BYTES] {
-    let flat = pool.as_flattened();
-    let start = offset as usize % POOL_BYTES;
-    match flat[start..].first_chunk() {
+    match pool_row_in_place(pool, offset) {
         Some(row) => *row,
-        None => core::array::from_fn(|byte| flat[(start + byte) % POOL_BYTES]),
+        None => {
+            let flat = pool.as_flattened();
+            let start = offset as usize % POOL_BYTES;
+            core::array::from_fn(|byte| flat[(start + byte) % POOL_BYTES])
+        }
     }
+}
+
+/// [`pool_row`] where it lies in the pool; `None` where it wraps.
+pub(crate) fn pool_row_in_place(
+    pool: &[[u8; ROW_BYTES]; 8],
+    offset: u64,
+) -> Option<&[u8; ROW_BYTES]> {
+    pool.as_flattened()[offset as usize % POOL_BYTES..].first_chunk()
 }
 
 const _: () = assert!(size_of::<AmxRegisters>() == REGISTER_BYTES);
