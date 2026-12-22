@@ -61,14 +61,29 @@ impl core::fmt::Debug for AmxRegisters {
     }
 }
 
+/// The 64 bytes at `offset` in a 512-byte circular pool. A row that does not
+/// wrap, as most do not, is one copy of a fixed size, which compiles to
+/// moves in line: a copy of a length known only at run time calls `memcpy`,
+/// whose string instructions on the UEFI target take over a hundred cycles
+/// even for no bytes. A row that wraps is read byte by byte, for the same
+/// reason.
 pub(crate) fn pool_row(pool: &[[u8; ROW_BYTES]; 8], offset: u64) -> [u8; ROW_BYTES] {
-    let flat = pool.as_flattened();
-    let start = offset as usize % POOL_BYTES;
-    let first = (POOL_BYTES - start).min(ROW_BYTES);
-    let mut row = [0; ROW_BYTES];
-    row[..first].copy_from_slice(&flat[start..start + first]);
-    row[first..].copy_from_slice(&flat[..ROW_BYTES - first]);
-    row
+    match pool_row_in_place(pool, offset) {
+        Some(row) => *row,
+        None => {
+            let flat = pool.as_flattened();
+            let start = offset as usize % POOL_BYTES;
+            core::array::from_fn(|byte| flat[(start + byte) % POOL_BYTES])
+        }
+    }
+}
+
+/// [`pool_row`] where it lies in the pool; `None` where it wraps.
+pub(crate) fn pool_row_in_place(
+    pool: &[[u8; ROW_BYTES]; 8],
+    offset: u64,
+) -> Option<&[u8; ROW_BYTES]> {
+    pool.as_flattened()[offset as usize % POOL_BYTES..].first_chunk()
 }
 
 const _: () = assert!(size_of::<AmxRegisters>() == REGISTER_BYTES);
@@ -97,5 +112,28 @@ mod tests {
         assert_eq!((x[0], x[1]), (1, 0));
         assert_eq!(registers.y_operand(POOL_BYTES as u64 - 64)[0], 0);
         assert_eq!(registers.y_operand(POOL_BYTES as u64 - 63)[63], 2);
+    }
+
+    /// Every offset of both pools, and offsets past them, which wrap: byte
+    /// `i` of the operand is byte `(offset + i) % 512` of its own pool.
+    #[test]
+    fn operands_read_every_offset_of_their_pool() {
+        let mut registers = AmxRegisters::zeroed();
+        // Period 251, a prime, so no two rows and no wrap look alike.
+        let x = |byte: usize| (byte % 251) as u8;
+        let y = |byte: usize| !x(byte);
+        for byte in 0..POOL_BYTES {
+            registers.x.as_flattened_mut()[byte] = x(byte);
+            registers.y.as_flattened_mut()[byte] = y(byte);
+        }
+        for offset in (0..2 * POOL_BYTES as u64).chain([u64::MAX - 511, u64::MAX]) {
+            let start = (offset % POOL_BYTES as u64) as usize;
+            let (row_x, row_y) = (registers.x_operand(offset), registers.y_operand(offset));
+            for byte in 0..ROW_BYTES {
+                let at = (start + byte) & 0x1ff;
+                assert_eq!(row_x[byte], x(at), "x byte {byte} at offset {offset}");
+                assert_eq!(row_y[byte], y(at), "y byte {byte} at offset {offset}");
+            }
+        }
     }
 }

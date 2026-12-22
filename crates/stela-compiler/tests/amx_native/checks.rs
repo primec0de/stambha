@@ -106,18 +106,24 @@ fn a_lacking_tier_fails_unless_named_optional() {
     let error = paths_on(fma_host, "").unwrap_err();
     assert!(error.contains("lacks avx512f"), "{error}");
     let (paths, notes) = paths_on(fma_host, "avx512f").unwrap();
-    assert_eq!(paths.len(), 4);
-    assert_eq!(notes.len(), 2, "{notes:?}");
+    assert_eq!(paths.len(), 6);
+    assert_eq!(notes.len(), 3, "{notes:?}");
     assert!(paths.iter().all(|paths| paths.tier() != Tier::Avx512));
-    let error = paths_on(TargetCpu::X86_64_V2, "avx512f,f16c").unwrap_err();
+    let error = paths_on(TargetCpu::X86_64_V2, "avx512f,f16c,avx2").unwrap_err();
     assert!(error.contains("lacks fma"), "{error}");
-    let (paths, notes) = paths_on(TargetCpu::X86_64_V2, " fma , avx512f,f16c").unwrap();
-    assert_eq!((paths.len(), notes.len()), (1, 5));
+    let (paths, notes) = paths_on(TargetCpu::X86_64_V2, " fma , avx512f,f16c,avx2").unwrap();
+    assert_eq!((paths.len(), notes.len()), (1, 8));
+    // F16C and FMA3 do not imply AVX2 (AMD Piledriver has both without it).
+    let piledriver = TargetCpu::X86_64_V2.with_fma().with_f16c();
+    let error = paths_on(piledriver, "avx512f").unwrap_err();
+    assert!(error.contains("lacks avx2"), "{error}");
+    let (paths, _) = paths_on(piledriver, "avx512f,avx2").unwrap();
+    assert!(paths.len() == 4 && paths.iter().all(|paths| !paths.avx2));
     assert!(
         paths_on(fma_host, "avx512bw")
             .unwrap_err()
             .contains("avx512bw")
     );
     let (paths, notes) = paths_on(TargetCpu::X86_64_V4, "").unwrap();
-    assert_eq!((paths.len(), notes.len()), (6, 0));
+    assert_eq!((paths.len(), notes.len()), (9, 0));
 }
