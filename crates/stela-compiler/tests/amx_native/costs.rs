@@ -166,7 +166,9 @@ fn costs() {
         .collect();
     let mut header = String::from("| form | task | model ns |");
     for paths in &paths {
-        header.push_str(&format!(" {0} ns | {0} routine ns |", paths.tier().name()));
+        let name = paths.tier().name();
+        let avx2 = if paths.avx2 { "+avx2" } else { "" };
+        header.push_str(&format!(" {name}{avx2} ns | {name}{avx2} routine ns |"));
     }
     eprintln!("{header}");
     for (name, task, operation, operand) in CASES {

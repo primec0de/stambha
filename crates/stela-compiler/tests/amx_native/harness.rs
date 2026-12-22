@@ -50,11 +50,12 @@ impl Random {
 }
 
 /// One host path: what `Native::select` gives a target with only a tier's
-/// own feature, and F16C or not.
+/// own feature, and F16C or not, and with F16C AVX2 or not.
 #[derive(Debug, Clone, Copy)]
 pub struct Paths {
     pub native: Native,
     pub f16c: bool,
+    pub avx2: bool,
 }
 
 impl Paths {
@@ -64,13 +65,13 @@ impl Paths {
 }
 
 /// The features [`STELA_AMX_OPTIONAL`] can name.
-const FEATURES: [&str; 3] = ["fma", "avx512f", "f16c"];
+const FEATURES: [&str; 4] = ["fma", "avx512f", "f16c", "avx2"];
 
 /// The variable that marks tiers a host may lack.
 pub const STELA_AMX_OPTIONAL: &str = "STELA_AMX_OPTIONAL";
 
 /// Every path the tests cover, on `host`: the model, FMA3 and AVX-512F
-/// tiers, each without and with F16C (a lower tier's instructions all exist
+/// tiers, each without F16C, with it, and with it and AVX2 (a lower tier's instructions all exist
 /// on a higher host, so each runs where its features do). A path needing a
 /// feature `host` lacks is an error unless `optional` (a comma-separated
 /// [`STELA_AMX_OPTIONAL`] value) names that feature; then it is left out
@@ -98,17 +99,21 @@ pub fn paths_on(host: TargetCpu, optional: &str) -> Result<(Vec<Paths>, Vec<Stri
             Some("avx512f"),
         ),
     ] {
-        for f16c in [false, true] {
-            let target = if f16c { base.with_f16c() } else { base };
+        for (f16c, avx2) in [(false, false), (true, false), (true, true)] {
+            let mut target = if f16c { base.with_f16c() } else { base };
+            if avx2 {
+                target = target.with_avx2();
+            }
             let lacking: Vec<&str> = feature
                 .filter(|_| !host.supports(base))
                 .into_iter()
                 .chain((f16c && !host.supports(TargetCpu::F16c)).then_some("f16c"))
+                .chain((avx2 && !host.supports(TargetCpu::Avx2)).then_some("avx2"))
                 .collect();
             if lacking.is_empty() {
                 let native = Native::select(target);
                 assert_eq!(native.tier(), tier, "the tier {target:?} selects");
-                paths.push(Paths { native, f16c });
+                paths.push(Paths { native, f16c, avx2 });
             } else if let Some(missing) = lacking.iter().find(|name| !optional.contains(name)) {
                 return Err(format!(
                     "the host lacks {missing}, which the AMX native tests cover: run them on a \
@@ -116,7 +121,7 @@ pub fn paths_on(host: TargetCpu, optional: &str) -> Result<(Vec<Paths>, Vec<Stri
                 ));
             } else {
                 notes.push(format!(
-                    "{} f16c={f16c}: the host lacks {}",
+                    "{} f16c={f16c} avx2={avx2}: the host lacks {}",
                     tier.name(),
                     lacking.join("+")
                 ));

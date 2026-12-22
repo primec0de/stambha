@@ -73,19 +73,32 @@ fn vecfp_half_matches_the_model_bit_for_bit() {
     differential(&VECFP_HALF, &native);
 }
 
-/// The EVEX.512 f16 row (the `Avx512` tier) and the VEX.128 one (`Fma`)
-/// give the same bytes over the ties table, in vecfp's and fma16's rows,
-/// with every lane and with scattered lanes enabled.
+/// The EVEX.512 f16 row (the `Avx512` tier) gives the VEX.128 one's bytes
+/// (`Fma` without AVX2) over the ties table.
 #[test]
 fn both_f16_row_kernels_give_the_same_bytes_at_ties() {
+    same_bytes_at_ties((Tier::Avx512, false), (Tier::Fma, false));
+}
+
+/// The VEX.256 f16 row (`Fma` with AVX2) gives the VEX.128 one's bytes over
+/// the ties table.
+#[test]
+fn both_vex_f16_row_kernels_give_the_same_bytes_at_ties() {
+    same_bytes_at_ties((Tier::Fma, true), (Tier::Fma, false));
+}
+
+/// Two paths with F16C, each a tier and AVX2 or not, give the same bytes
+/// over the ties table, in vecfp's and fma16's rows, with every lane and
+/// with scattered lanes enabled.
+fn same_bytes_at_ties(one: (Tier, bool), other: (Tier, bool)) {
     let tiers = harness::tiers();
-    let path = |tier: Tier| {
+    let path = |(tier, avx2): (Tier, bool)| {
         tiers
             .iter()
-            .find(|paths| paths.tier() == tier && paths.f16c)
-            .unwrap_or_else(|| panic!("no {} path with F16C", tier.name()))
+            .find(|paths| paths.tier() == tier && paths.f16c && paths.avx2 == avx2)
+            .unwrap_or_else(|| panic!("no {} path with F16C, avx2={avx2}", tier.name()))
     };
-    let (evex, vex) = (path(Tier::Avx512), path(Tier::Fma));
+    let (one, other) = (path(one), path(other));
     for (index, &x) in HALVES.iter().enumerate() {
         let mut registers = AmxRegisters::zeroed();
         for lane in 0..32 {
@@ -117,9 +130,73 @@ fn both_f16_row_kernels_give_the_same_bytes_at_ties() {
                 registers
             };
             assert!(
-                run(evex) == run(vex),
+                run(one) == run(other),
                 "x {x:#06x} {operation:?} {operand:#x}"
             );
+        }
+    }
+}
+
+/// `vecfp` f16 rows over every X, with Y and Z chosen so that sums fall on
+/// and next to f16 rounding points, cancel, or are subnormal: each F16C
+/// path gives the model's bytes with every lane on, scattered lanes on and a
+/// broadcast Y lane, adding, subtracting and with the product alone.
+#[test]
+fn vecfp_half_matches_the_model_over_every_x() {
+    let mut random = Random(0x5be0_cd19_137e_2179);
+    let tiers = harness::tiers();
+    let paths: Vec<&Paths> = tiers.iter().filter(|paths| paths.f16c).collect();
+    assert!(!paths.is_empty(), "no F16C path ran");
+    for start in (0..=u16::MAX).step_by(32) {
+        let mut registers = AmxRegisters::zeroed();
+        for lane in 0..32usize {
+            let x = start + lane as u16;
+            let bits = random.next();
+            // One significant bit, few bits, a special value, or any.
+            let y = match bits % 4 {
+                0 => (bits >> 8) as u16 & 0xfc00,
+                1 => (bits >> 8) as u16 & 0xfc03,
+                2 => HALVES[(bits >> 8) as usize % HALVES.len()],
+                _ => (bits >> 8) as u16,
+            };
+            let exponent = |half: u16| i32::from(half >> 10 & 31).max(1);
+            let product = (exponent(x) + exponent(y) - 15).clamp(0, 30);
+            // Near the product (cancelling), half a unit or so away from
+            // it (ties), a special value, or any.
+            let near = |shift: i32| {
+                let exponent = (product + shift).clamp(0, 30) as u16;
+                (bits >> 32) as u16 & 0x83ff | exponent << 10
+            };
+            let z = match bits >> 2 & 3 {
+                0 => near((bits >> 56) as i32 % 3 - 1),
+                1 => near((bits >> 56) as i32 % 3 + 10) & 0xfc01,
+                2 => HALVES[(bits >> 48) as usize % HALVES.len()],
+                _ => (bits >> 32) as u16,
+            };
+            let at = 2 * lane..2 * lane + 2;
+            registers.x[0][at.clone()].copy_from_slice(&x.to_le_bytes());
+            registers.y[0][at.clone()].copy_from_slice(&y.to_le_bytes());
+            registers.z[5][at].copy_from_slice(&z.to_le_bytes());
+        }
+        let lane = random.next() % 32;
+        // Every lane; the odd or even ones; the first or last few; Y's lane.
+        for lanes in [0, 1 + lane % 2, 4 << 6 | lane, 5 << 6 | lane, 1 << 6 | lane] {
+            for mode in [0u64, 1, 10] {
+                let operand = 2 << 42 | mode << 47 | lanes << 32 | 5 << 20;
+                for paths in &paths {
+                    assert!(
+                        check(
+                            &native,
+                            paths,
+                            Generation::M2,
+                            &registers,
+                            AmxOperation::VectorFloat,
+                            operand
+                        ),
+                        "{paths:?} {operand:#x} left to the model"
+                    );
+                }
+            }
         }
     }
 }

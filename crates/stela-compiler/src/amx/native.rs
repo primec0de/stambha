@@ -28,8 +28,9 @@
 //!   on f32 and f64 lanes with the FMA row kernels, on f16 into f32 (type
 //!   3) with F16C; modes 4 (`x <= 0 ? 0 : y`), 5 and 7 (FMIN and FMAX with
 //!   the default NaN, -0 below +0) as integer bit selections on every tier.
-//!   The f16 rows (VEX.128, four lanes per step; on the `Avx512` tier
-//!   EVEX.512, sixteen lanes per step with opmask enables): the product of
+//!   The f16 rows (VEX.128, four lanes per step; with AVX2 VEX.256, eight;
+//!   on the `Avx512` tier EVEX.512, sixteen lanes per step with opmask
+//!   enables): the product of
 //!   two f16 values is exact in f32, the f32 sum is rounded to odd from its
 //!   exact TwoSum error, and the conversion to f16 then rounds once
 //!   correctly (24 >= 11 + 2 bits).
@@ -112,6 +113,9 @@ pub struct Native {
     tier: Tier,
     /// VEX F16C: `fma32`'s f16 widening on the `Fma` tier, and `vecfp` f16.
     f16c: bool,
+    /// AVX2, which neither FMA3 nor F16C implies: the f16 rows eight lanes
+    /// per step, whose integer steps on YMM registers are AVX2's.
+    avx2: bool,
 }
 
 impl Native {
@@ -124,6 +128,7 @@ impl Native {
     pub const MODEL: Self = Self {
         tier: Tier::Model,
         f16c: false,
+        avx2: false,
     };
 
     /// The best paths `target` admits. AVX-512F has its own EVEX f16
@@ -142,6 +147,7 @@ impl Native {
         Self {
             tier,
             f16c: target.supports(TargetCpu::F16c),
+            avx2: target.supports(TargetCpu::Avx2),
         }
     }
 
@@ -174,7 +180,7 @@ impl Native {
             #[cfg(target_arch = "x86_64")]
             AmxOperation::Fma16 | AmxOperation::Fms16 => {
                 (self.f16c || copies((operand >> 27) & 7))
-                    && x86::fused_half(self.tier, registers, operation, operand)
+                    && x86::fused_half(self, registers, operation, operand)
             }
             #[cfg(target_arch = "x86_64")]
             AmxOperation::VectorFloat => x86::vector_float(self, generation, registers, operand),
@@ -1540,7 +1546,7 @@ mod x86 {
                 (_, false) => {
                     let z = &mut registers.z[z_row];
                     let lanes = HalfLanes::of(enable);
-                    half_row(native.tier, z, &x, &y, &lanes, subtract, product);
+                    half_row(native, z, &x, &y, &lanes, subtract, product);
                 }
                 (_, true) => {
                     widened_vector(registers, &x, &y, enable, z_row, subtract, product);
@@ -1778,7 +1784,7 @@ mod x86 {
     /// alone (1) adds it to -0, which leaves every product unchanged (and
     /// `-0 - p` is `-p`, both zeros included), so it too rounds once.
     pub(super) fn fused_half(
-        tier: Tier,
+        native: Native,
         registers: &mut AmxRegisters,
         operation: AmxOperation,
         operand: u64,
@@ -1810,7 +1816,15 @@ mod x86 {
             let saved = enter();
             if operand & VECTOR != 0 {
                 let z = &mut registers.z[z_row];
-                half_row(tier, z, &x, &y, &HalfLanes::of(x_enable), subtract, product);
+                half_row(
+                    native,
+                    z,
+                    &x,
+                    &y,
+                    &HalfLanes::of(x_enable),
+                    subtract,
+                    product,
+                );
             } else if operand & super::WIDEN_16_32 == 0 {
                 let lanes = HalfLanes::of(x_enable);
                 for j in (0..32).filter(|&j| on(y_enable, j, 2)) {
@@ -1822,7 +1836,7 @@ mod x86 {
                         *chunk = word;
                     }
                     let z = &mut registers.z[j * 2 + (z_row & 1)];
-                    half_row(tier, z, &x, &lane, &lanes, subtract, product);
+                    half_row(native, z, &x, &lane, &lanes, subtract, product);
                 }
             } else {
                 widened_rows(registers, &x, &y, x_enable, y_enable, subtract, product);
@@ -1834,7 +1848,8 @@ mod x86 {
 
     /// The f16 lanes an operation writes, as each row kernel takes them.
     struct HalfLanes {
-        /// Per byte: all ones in each written lane ([`fused_half_row`]).
+        /// Per byte: all ones in each written lane ([`fused_half_row`],
+        /// [`fused_half_row_avx2`]).
         mask: Row,
         /// Bit i: lane i written ([`fused_half_row_avx512`]).
         lanes: u32,
@@ -1863,13 +1878,15 @@ mod x86 {
 
     /// One f16 row: `z ± x*y`, or `-0 ± x*y` for the `product` alone, lane
     /// by lane where `lanes` are on: sixteen lanes per step with opmask
-    /// enables on the AVX-512F tier, four with byte blends on F16C.
+    /// enables on the AVX-512F tier, else with byte blends eight on AVX2 and
+    /// four on F16C alone.
     ///
     /// # Safety
-    /// The tier's features exist (AVX-512F with its OS-enabled state for
-    /// `Avx512`, else F16C and AVX); MXCSR holds the AMX environment.
+    /// The features of `native` exist (AVX-512F with its OS-enabled state for
+    /// `Avx512`, else F16C and AVX, and AVX2 where it says so); MXCSR holds
+    /// the AMX environment.
     unsafe fn half_row(
-        tier: Tier,
+        native: Native,
         z: &mut Row,
         x: &Row,
         y: &Row,
@@ -1880,8 +1897,10 @@ mod x86 {
         let addend = product.then_some(&HALF_NEGATIVE_ZEROS);
         // SAFETY: the caller's contract.
         unsafe {
-            if tier == Tier::Avx512 {
+            if native.tier == Tier::Avx512 {
                 fused_half_row_avx512(x, y, addend, z, lanes.lanes, subtract);
+            } else if native.avx2 {
+                fused_half_row_avx2(x, y, addend, z, &lanes.mask, subtract);
             } else {
                 fused_half_row(x, y, addend, z, &lanes.mask, subtract);
             }
@@ -2074,6 +2093,89 @@ mod x86 {
                 "add eax, 8",
                 "cmp eax, 64",
                 "jb 3b",
+                x = in(reg) x.as_ptr(),
+                y = in(reg) y.as_ptr(),
+                a = in(reg) addend,
+                z = in(reg) z,
+                m = in(reg) mask.as_ptr(),
+                nan = in(reg) &raw const NAN_32,
+                subtract = in(reg) u32::from(subtract),
+                out("rax") _,
+                clobber_abi("sysv64"),
+                options(nostack),
+            );
+        }
+    }
+
+    /// [`fused_half_row`] on VEX.256, eight lanes per step: the same
+    /// instructions on YMM registers, whose integer forms are AVX2's, with
+    /// each step's eight f16 results merged and stored as 16 bytes.
+    ///
+    /// # Safety
+    /// AVX2 and F16C exist; MXCSR holds the AMX environment.
+    unsafe fn fused_half_row_avx2(
+        x: &Row,
+        y: &Row,
+        addend: Option<&Row>,
+        z: &mut Row,
+        mask: &Row,
+        subtract: bool,
+    ) {
+        let z = z.as_mut_ptr();
+        let addend = addend.map_or(z.cast_const(), |row| row.as_ptr());
+        // SAFETY: five live 64-byte rows (the addend may be Z, which each
+        // step reads before it writes); the caller's contract.
+        unsafe {
+            asm!(
+                "vpcmpeqd ymm10, ymm10, ymm10",
+                "vpslld ymm11, ymm10, 31",
+                "vpsrld ymm10, ymm10, 31",
+                "vbroadcastss ymm12, dword ptr [{nan}]",
+                "vpxor ymm13, ymm13, ymm13",
+                "test {subtract:e}, {subtract:e}",
+                "jz 2f",
+                "vmovdqa ymm13, ymm11",
+                "2:",
+                "xor eax, eax",
+                "3:",
+                "vcvtph2ps ymm0, xmmword ptr [{x} + rax]",
+                "vcvtph2ps ymm1, xmmword ptr [{y} + rax]",
+                "vcvtph2ps ymm2, xmmword ptr [{a} + rax]",
+                // p = x*y, exact; negated for z - x*y.
+                "vmulps ymm3, ymm0, ymm1",
+                "vxorps ymm3, ymm3, ymm13",
+                // s = p + z and its TwoSum error e.
+                "vaddps ymm4, ymm3, ymm2",
+                "vsubps ymm5, ymm4, ymm3",
+                "vsubps ymm6, ymm4, ymm5",
+                "vsubps ymm6, ymm3, ymm6",
+                "vsubps ymm7, ymm2, ymm5",
+                "vaddps ymm6, ymm6, ymm7",
+                // Inexact (ordered, nonzero e) and even: step toward s + e.
+                "vxorps ymm7, ymm7, ymm7",
+                "vcmpps ymm7, ymm6, ymm7, 12",
+                "vpand ymm8, ymm4, ymm10",
+                "vpxor ymm9, ymm9, ymm9",
+                "vpcmpeqd ymm8, ymm8, ymm9",
+                "vpand ymm7, ymm7, ymm8",
+                "vpxor ymm9, ymm4, ymm6",
+                "vpsrad ymm9, ymm9, 31",
+                "vpor ymm9, ymm9, ymm10",
+                "vpand ymm9, ymm9, ymm7",
+                "vpaddd ymm4, ymm4, ymm9",
+                // NaN sums become the default NaN.
+                "vcmpps ymm7, ymm4, ymm4, 3",
+                "vblendvps ymm4, ymm4, ymm12, ymm7",
+                "vcvtps2ph xmm4, ymm4, 0",
+                // Disabled lanes keep Z.
+                "vmovdqu xmm5, xmmword ptr [{z} + rax]",
+                "vmovdqu xmm6, xmmword ptr [{m} + rax]",
+                "vpblendvb xmm4, xmm5, xmm4, xmm6",
+                "vmovdqu xmmword ptr [{z} + rax], xmm4",
+                "add eax, 16",
+                "cmp eax, 64",
+                "jb 3b",
+                "vzeroupper",
                 x = in(reg) x.as_ptr(),
                 y = in(reg) y.as_ptr(),
                 a = in(reg) addend,
@@ -2572,7 +2674,7 @@ mod x86 {
                         let half = u64::from(u16::from_le_bytes([y[2 * j], y[2 * j + 1]]));
                         let lane = splat(half, 2);
                         let z = &mut registers.z[(j * 2) | (z_row & 1)];
-                        half_row(native.tier, z, &x, &lane, &lanes, subtract, false);
+                        half_row(native, z, &x, &lane, &lanes, subtract, false);
                     }
                     leave(saved);
                 }
