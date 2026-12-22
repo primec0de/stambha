@@ -15,6 +15,8 @@
 //! the step loop's phase that holds it ([`charged`]), but one taken while a
 //! waiting PE polls for a wake or halts is [`IDLE`] at once.
 
+pub mod memory;
+
 use alloc::{boxed::Box, format, string::String};
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use stela_engine::machine::engine::step_timing::{CodeRegion, EXIT_SLOTS, Phase};

@@ -40,13 +40,19 @@
 //! writes, and the NMI keeps that word and the sample's period in the
 //! processor's ring (`stela_boot_core::block_samples`), which the engine
 //! takes after the run (`Host::profile_blocks`, [`take_blocks`]).
+//!
+//! A sample whose instruction pointer is in memcpy, memmove, memset or
+//! memcmp ([`routines`]) also counts for that routine, under the class it
+//! is charged to: the `PES MEM` line shows what each phase spends there.
 use super::super::run::EXIT_NAMES;
 use super::local;
 use crate::output;
 use alloc::{boxed::Box, format, string::String, vec::Vec};
 use core::arch::asm;
+use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering::Relaxed};
 use stela_boot_core::block_samples::BlockRing;
+use stela_boot_core::host_samples::memory::{self, ROUTINES, Routines, memory_shares};
 use stela_boot_core::host_samples::{
     CLASSES, Counts, IDLE, NativeSample, OUTSIDE, PENDING, SAMPLED, Tags, charged, native, shares,
 };
@@ -114,6 +120,9 @@ struct Sampler {
     pending: [[AtomicU64; SAMPLED]; PENDING],
     /// Events by class, which only charges add to.
     counts: [[AtomicU64; SAMPLED]; CLASSES],
+    /// The events of `pending` and of `counts` in each memory routine.
+    memory_pending: [[[AtomicU64; SAMPLED]; PENDING]; ROUTINES],
+    memory_counts: [[[AtomicU64; SAMPLED]; CLASSES]; ROUTINES],
     /// TSC ticks the NMIs took, measured and estimated, and their count.
     spent: AtomicU64,
     samples: AtomicU64,
@@ -125,6 +134,10 @@ struct Sampler {
     idle: AtomicBool,
     /// An NMI added to `pending` since the last charge.
     sampled: AtomicBool,
+    /// One of them was in a memory routine.
+    memory_sampled: AtomicBool,
+    /// Where the memory routines are.
+    routines: Routines,
     /// The processor's private arena.
     arena: Option<Tags>,
     /// The PAC service's call ends ([`step_timing::pointer_service_calls`]).
@@ -233,12 +246,18 @@ pub(super) fn start(pe: usize, counters: [u32; SAMPLED], clear: Option<u32>, rea
         adjust: [const { AtomicU64::new(0) }; SAMPLED],
         pending: [const { [const { AtomicU64::new(0) }; SAMPLED] }; PENDING],
         counts: [const { [const { AtomicU64::new(0) }; SAMPLED] }; CLASSES],
+        memory_pending: [const { [const { [const { AtomicU64::new(0) }; SAMPLED] }; PENDING] };
+            ROUTINES],
+        memory_counts: [const { [const { [const { AtomicU64::new(0) }; SAMPLED] }; CLASSES] };
+            ROUTINES],
         spent: AtomicU64::new(0),
         samples: AtomicU64::new(0),
         entry: ENTRY_TICKS.max(read_ticks),
         filling: AtomicBool::new(false),
         idle: AtomicBool::new(false),
         sampled: AtomicBool::new(false),
+        memory_sampled: AtomicBool::new(false),
+        routines: routines(),
         arena: Tags::new(state.code_virtual, state.code_bytes),
         service_calls,
         lost: AtomicU64::new(0),
@@ -262,6 +281,63 @@ pub(super) fn start(pe: usize, counters: [u32; SAMPLED], clear: Option<u32>, rea
             period,
             tables / 1024
         ));
+        let mut line = String::from("PMU sampling: memory routines at image offset+bytes");
+        let base = &raw const __ImageBase as u64;
+        let names = memory::NAMES.iter().chain(&["memcmp-tail"]);
+        for (name, (start, bytes)) in names.zip(routines().spans) {
+            line.push_str(&match bytes {
+                0 => format!(" {name}=none"),
+                bytes => format!(" {name}={:#x}+{bytes}", start.wrapping_sub(base)),
+            });
+        }
+        line.push_str(" (PES MEM)\n");
+        output::arguments(format_args!("{line}"));
+    }
+}
+
+unsafe extern "C" {
+    static __ImageBase: u8;
+    fn memcpy(to: *mut c_void, from: *const c_void, bytes: usize) -> *mut c_void;
+    fn memmove(to: *mut c_void, from: *const c_void, bytes: usize) -> *mut c_void;
+    fn memset(to: *mut c_void, byte: i32, bytes: usize) -> *mut c_void;
+    fn memcmp(one: *const c_void, other: *const c_void, bytes: usize) -> i32;
+}
+
+/// Where this image's memory routines are, from their code
+/// ([`memory::extent`]).
+fn routines() -> Routines {
+    let base = &raw const __ImageBase as u64;
+    // SAFETY: the mapped PE headers of this image: `e_lfanew`, then the
+    // optional header's SizeOfCode and BaseOfCode.
+    let (code, size) = unsafe {
+        let header = u64::from((base as *const u32).byte_add(0x3c).read_unaligned());
+        let pe = (base + header) as *const u32;
+        (
+            base + u64::from(pe.byte_add(0x2c).read_unaligned()),
+            u64::from(pe.byte_add(0x1c).read_unaligned()),
+        )
+    };
+    let bytes = |start: u64, most: usize| {
+        let held = size.saturating_sub(start.wrapping_sub(code));
+        // SAFETY: inside this image's code, which stays mapped and which
+        // nothing writes.
+        unsafe { core::slice::from_raw_parts(start as *const u8, most.min(held as usize)) }
+    };
+    let span = |start: u64| {
+        let extent = memory::extent(bytes(start, memory::MAX_BYTES));
+        (start, extent.unwrap_or(0) as u64)
+    };
+    let [copy, moved, set, compare] = [
+        memcpy as *const () as u64,
+        memmove as *const () as u64,
+        memset as *const () as u64,
+        memcmp as *const () as u64,
+    ]
+    .map(span);
+    let tail = memory::tail_call(bytes(compare.0, compare.1 as usize))
+        .map_or((0, 0), |offset| span(compare.0.wrapping_add_signed(offset)));
+    Routines {
+        spans: [copy, moved, set, compare, tail],
     }
 }
 
@@ -400,6 +476,7 @@ pub(crate) fn overflow(rip: u64, rsp: u64) -> u64 {
         0 => OUTSIDE,
         top => sampler.native_class(rip, rsp, top),
     };
+    let routine = sampler.routines.at(rip);
     let mut bits = 0;
     for (counter, &fired) in fired.iter().enumerate() {
         if fired {
@@ -408,6 +485,13 @@ pub(crate) fn overflow(rip: u64, rsp: u64) -> u64 {
                 add(&sampler.counts[IDLE][counter], events);
             } else {
                 add(&sampler.pending[class][counter], events);
+            }
+            if let Some(routine) = routine {
+                let events_in = match idle {
+                    true => &sampler.memory_counts[routine][IDLE],
+                    false => &sampler.memory_pending[routine][class],
+                };
+                add(&events_in[counter], events);
             }
             // A cycles sample in native code names the block running.
             if counter == 0 && top != 0 {
@@ -418,6 +502,9 @@ pub(crate) fn overflow(rip: u64, rsp: u64) -> u64 {
         }
     }
     if !idle {
+        if routine.is_some() {
+            sampler.memory_sampled.store(true, Relaxed);
+        }
         sampler.sampled.store(true, Relaxed);
     }
     if let Some(clear) = sampler.clear {
@@ -469,12 +556,28 @@ pub(super) fn idle(idle: bool) {
 fn charge_to(sampler: &Sampler, phase: Option<Phase>, slot: Option<usize>) {
     // Cleared first: an NMI from here on marks its sample again.
     sampler.sampled.store(false, Relaxed);
-    for class in 0..PENDING {
+    move_pending(&sampler.pending, &sampler.counts, phase, slot);
+    if sampler.memory_sampled.load(Relaxed) {
+        sampler.memory_sampled.store(false, Relaxed);
+        for (pending, counts) in sampler.memory_pending.iter().zip(&sampler.memory_counts) {
+            move_pending(pending, counts, phase, slot);
+        }
+    }
+}
+
+/// Move the events of `pending` to the classes of `counts` they are charged
+/// to.
+fn move_pending(
+    pending: &[[AtomicU64; SAMPLED]; PENDING],
+    counts: &[[AtomicU64; SAMPLED]; CLASSES],
+    phase: Option<Phase>,
+    slot: Option<usize>,
+) {
+    for (class, pending) in pending.iter().enumerate() {
         let to = charged(class, phase, slot);
-        for counter in 0..SAMPLED {
-            let events = sampler.pending[class][counter].swap(0, Relaxed);
+        for (pending, total) in pending.iter().zip(&counts[to]) {
+            let events = pending.swap(0, Relaxed);
             if events != 0 {
-                let total = &sampler.counts[to][counter];
                 total.store(total.load(Relaxed).wrapping_add(events), Relaxed);
             }
         }
@@ -540,6 +643,7 @@ pub(super) fn tag(code: u64, bytes: usize, regions: &[(u32, CodeRegion)]) {
 /// the last beat.
 pub(crate) struct Seen {
     counts: Vec<Counts>,
+    memory: Vec<[Counts; ROUTINES]>,
     spent: Vec<u64>,
     samples: Vec<u64>,
     lost: Vec<u64>,
@@ -550,6 +654,7 @@ impl Seen {
     pub(crate) const fn new() -> Self {
         Self {
             counts: Vec::new(),
+            memory: Vec::new(),
             spent: Vec::new(),
             samples: Vec::new(),
             lost: Vec::new(),
@@ -602,6 +707,11 @@ pub(crate) fn native_share(seen: &Seen, pe: usize) -> Option<[u64; SAMPLED]> {
 /// `nat-other`, then outside native code `glue`, `sch`, `dev`, `fetch`,
 /// `x:KIND` per exit kind, `x:other` and `host`. `overhead=` is the NMIs'
 /// share of the beat's TSC ticks; `lost=` overflows whose NMI never came.
+///
+/// Then the `PES MEM` lines, `pe=N` and `all:`, of the same samples: the
+/// share in percent of the instructions and cycles in memcpy, memmove,
+/// memset and memcmp (`mem=I/C`, then each), then by the class that called
+/// them (`CLASS:name=I/C`, [`memory_shares`]). A PE with none prints none.
 pub(crate) fn report(seen: &mut Seen) {
     if !ACTIVE.load(Relaxed) {
         return;
@@ -618,6 +728,7 @@ pub(crate) fn report(seen: &mut Seen) {
     let pes = samplers.last().map_or(0, |sampler| sampler.pe + 1);
     if seen.counts.len() < pes {
         seen.counts.resize(pes, [[0; SAMPLED]; CLASSES]);
+        seen.memory.resize(pes, [[[0; SAMPLED]; CLASSES]; ROUTINES]);
         seen.spent.resize(pes, 0);
         seen.samples.resize(pes, 0);
         seen.lost.resize(pes, 0);
@@ -629,16 +740,17 @@ pub(crate) fn report(seen: &mut Seen) {
     };
     seen.at = now;
     let mut machine = [[0u64; SAMPLED]; CLASSES];
+    let mut machine_memory = [[[0u64; SAMPLED]; CLASSES]; ROUTINES];
     for sampler in &samplers {
         let pe = sampler.pe;
-        let mut classes = [[0u64; SAMPLED]; CLASSES];
-        for (class, events) in classes.iter_mut().enumerate() {
-            for (counter, value) in events.iter_mut().enumerate() {
-                let total = sampler.counts[class][counter].load(Relaxed);
-                *value = total.wrapping_sub(seen.counts[pe][class][counter]);
-                seen.counts[pe][class][counter] = total;
-                machine[class][counter] += *value;
-            }
+        let classes = since(&sampler.counts, &mut seen.counts[pe], &mut machine);
+        let mut memory = [[[0u64; SAMPLED]; CLASSES]; ROUTINES];
+        for (routine, events) in memory.iter_mut().enumerate() {
+            *events = since(
+                &sampler.memory_counts[routine],
+                &mut seen.memory[pe][routine],
+                &mut machine_memory[routine],
+            );
         }
         let spent = sampler.spent.load(Relaxed);
         let beat_spent = spent.wrapping_sub(core::mem::replace(&mut seen.spent[pe], spent));
@@ -669,10 +781,41 @@ pub(crate) fn report(seen: &mut Seen) {
         }
         line.push_str(&shares(&classes, &EXIT_NAMES));
         line.push('\n');
+        if memory
+            .as_flattened()
+            .as_flattened()
+            .iter()
+            .any(|&events| events != 0)
+        {
+            line.push_str(&format!("PES MEM pe={pe}"));
+            line.push_str(&memory_shares(&memory, &classes, &EXIT_NAMES));
+            line.push('\n');
+        }
         output::arguments(format_args!("{line}"));
     }
     let mut line = String::from("PES WHERE all:");
     line.push_str(&shares(&machine, &EXIT_NAMES));
+    line.push_str("\nPES MEM all:");
+    line.push_str(&memory_shares(&machine_memory, &machine, &EXIT_NAMES));
     line.push('\n');
     output::arguments(format_args!("{line}"));
+}
+
+/// The events of `counts` since `seen`, which becomes `counts`, added to
+/// `machine` too.
+fn since(
+    counts: &[[AtomicU64; SAMPLED]; CLASSES],
+    seen: &mut Counts,
+    machine: &mut Counts,
+) -> Counts {
+    let mut events = [[0; SAMPLED]; CLASSES];
+    for (class, events) in events.iter_mut().enumerate() {
+        for (counter, value) in events.iter_mut().enumerate() {
+            let total = counts[class][counter].load(Relaxed);
+            *value = total.wrapping_sub(seen[class][counter]);
+            seen[class][counter] = total;
+            machine[class][counter] += *value;
+        }
+    }
+    events
 }
