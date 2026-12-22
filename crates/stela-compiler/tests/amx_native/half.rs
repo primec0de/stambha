@@ -216,7 +216,7 @@ fn vecfp_half_whole_rows_match_at_every_offset_lane_and_row() {
         let bits = random.next();
         let other = bits % 512;
         for (x, y) in [(offset, other), (other, offset)] {
-            for lanes in [0, 1 << 6 | offset % 32] {
+            for lanes in [0, (1 << 6) | (offset % 32)] {
                 let operand = 2 << 42
                     | (bits >> 9 & 1) << 47
                     | (bits >> 10 & 1) << 37
