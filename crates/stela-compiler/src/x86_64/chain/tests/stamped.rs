@@ -507,6 +507,10 @@ fn stamps_go_with_drops_contexts_and_cell_changes() {
 /// While another thread retires and relinks the cell's block, a thread
 /// running the stamped tail never enters a block after the change it has
 /// seen: the cell's `live` word and the stamps go before the change ends.
+/// A run that raced the change may also leave to the engine, its target,
+/// word and account as the exit left them: a probe that finds the cell
+/// empty or torn goes to the table, whose entry the next change may be
+/// writing.
 #[test]
 fn a_cell_changed_on_another_core_ends_its_stamps_there() {
     let pc = 0x1_8000_0040_u64;
@@ -575,12 +579,17 @@ fn a_cell_changed_on_another_core_ends_its_stamps_there() {
             }
         }
         let _leaving = Leaving(&finished);
+        let ran = 2;
+        let left = (
+            pc,
+            u64::from(ExitWord::from(ExitKind::Direct).encoded() | ran << ExitWord::RAN_SHIFT),
+        );
         let mut after = 0u32;
         while !done.load(Ordering::SeqCst) {
             // Relinks give a new cell number: the stamped tail follows.
             {
                 let table = table.lock().unwrap();
-                tail(&region, &table, 0x1000, pc, Some(held), 2);
+                tail(&region, &table, 0x1000, pc, Some(held), ran);
             }
             let seen = changed.load(Ordering::SeqCst);
             control.account = Account::new(MAX_BUDGET);
@@ -590,7 +599,13 @@ fn a_cell_changed_on_another_core_ends_its_stamps_there() {
                 after += 1;
                 changed.store(false, Ordering::SeqCst);
             } else {
-                assert!(result == (0x7701, 99) || result == (0x7702, 99));
+                let entered = result == (0x7701, 99) || result == (0x7702, 99);
+                let unspent = control.account == Account::new(MAX_BUDGET);
+                assert!(
+                    entered || (result == left && unspent),
+                    "{result:x?}, account {:?}",
+                    control.account
+                );
             }
         }
         assert!(after > 100, "{after}");
