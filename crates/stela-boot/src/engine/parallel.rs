@@ -104,6 +104,9 @@ pub(crate) struct Settings {
     /// `--tlbi-keep` and `--tlbi-verify-check` ([`stela_boot_core::options::System::tlbi_keep`]),
     /// as on the home machine.
     pub tlbi_keep: (bool, bool),
+    /// `--pac-cold` ([`stela_boot_core::options::System::pac_cold`]), as on
+    /// the home machine.
+    pub pac_cold: bool,
     /// `--share-aliases` ([`stela_boot_core::options::System::share_aliases`]),
     /// as on the home machine.
     pub share_aliases: bool,
@@ -148,6 +151,7 @@ pub(crate) fn spawn<H: Host>(
             step_timing: settings.step_timing,
             amx_model: settings.amx_model,
             tlbi_keep: settings.tlbi_keep,
+            pac_cold: settings.pac_cold,
             share_aliases: settings.share_aliases,
             refill_cap: settings.refill_cap,
             hle: settings.hle.clone(),
@@ -176,6 +180,7 @@ struct Pe {
     step_timing: bool,
     amx_model: u32,
     tlbi_keep: (bool, bool),
+    pac_cold: bool,
     share_aliases: bool,
     refill_cap: Option<usize>,
     hle: stela_engine::hle::Config,
@@ -194,6 +199,7 @@ impl Pe {
             step_timing,
             amx_model,
             tlbi_keep,
+            pac_cold,
             share_aliases,
             refill_cap,
             hle,
@@ -222,6 +228,7 @@ impl Pe {
         machine.set_step_timing(step_timing);
         machine.set_amx_model(amx_model);
         machine.set_tlbi_keep(tlbi_keep.0, tlbi_keep.1);
+        machine.set_pac_cold(pac_cold);
         machine.set_share_aliases(share_aliases);
         if let Some(pages) = refill_cap {
             let (_, unhit) = machine.refill_limits();

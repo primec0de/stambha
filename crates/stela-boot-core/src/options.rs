@@ -539,6 +539,13 @@ pub const TLBI_VERIFY_CHECK: &str = "--tlbi-verify-check";
 /// 13; it stays off by default until a boot has proven it.
 pub const SHARE_ALIASES: &str = "--share-aliases";
 
+/// Place what a block's authenticated return or branch leaves to the PAC
+/// service after the block's exits, out of what a running block fetches,
+/// rather than behind a jump in the middle of it (`--pac-cold on|off`, off
+/// unless given). An A/B setting the store keys blocks apart by,
+/// hand-written, so the options revision stays 13.
+pub const PAC_COLD: &str = "--pac-cold";
+
 /// The most pages a TLBI of everything leaves to walk again for each
 /// forgotten context's key (`--refill-cap N`, 0 to [`REFILL_CAP_PAGES`],
 /// 2,048 unless given; 0 refills nothing): an A/B setting for the
@@ -1015,6 +1022,9 @@ pub struct System {
     /// [`SHARE_ALIASES`]'s value, unset where the line has none
     /// ([`Self::share_aliases`]).
     pub share_aliases: Option<bool>,
+    /// [`PAC_COLD`]'s value, unset where the line has none
+    /// ([`Self::pac_cold`]).
+    pub pac_cold: Option<bool>,
     /// [`REFILL_CAP`]'s pages, unset where the line has none
     /// ([`Self::refill_cap`]).
     pub refill_cap: Option<usize>,
@@ -1239,6 +1249,7 @@ impl Default for System {
             intel_gpu_driver: None,
             tlbi_verify_check: false,
             share_aliases: None,
+            pac_cold: None,
             refill_cap: None,
             core_trial: false,
             tier2: None,
@@ -1482,6 +1493,12 @@ impl System {
     /// code ([`SHARE_ALIASES`]): off unless `--share-aliases on`.
     pub fn share_aliases(&self) -> bool {
         self.share_aliases.unwrap_or(false)
+    }
+
+    /// Whether PAC terminals' slow paths lie after their blocks' exits
+    /// ([`PAC_COLD`]): off unless `--pac-cold on`.
+    pub fn pac_cold(&self) -> bool {
+        self.pac_cold.unwrap_or(false)
     }
 
     /// The pages a TLBI of everything leaves to walk again a key
@@ -1977,6 +1994,10 @@ impl fmt::Display for System {
         line.value(
             SHARE_ALIASES,
             self.share_aliases.map(|on| if on { "on" } else { "off" }),
+        )?;
+        line.value(
+            PAC_COLD,
+            self.pac_cold.map(|on| if on { "on" } else { "off" }),
         )?;
         line.value(I915_GUC, self.i915_guc.map(crate::intel_guc::Setting::name))?;
         line.value(

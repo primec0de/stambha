@@ -99,7 +99,7 @@ fn on(option: &str) -> bool {
     value(option) == "on"
 }
 
-fn forks() -> [Fork; 31] {
+fn forks() -> [Fork; 32] {
     [
         Fork {
             valid: &["--acpi-hardware"],
@@ -185,6 +185,17 @@ fn forks() -> [Fork; 31] {
                 ("--share-aliases 1", Error::ShareAliases),
             ],
             duplicate: Some(Error::DuplicateShareAliases),
+        },
+        Fork {
+            valid: &["--pac-cold on", "--pac-cold off"],
+            set: |o, t| o.pac_cold = Some(on(t)),
+            bad: &[
+                ("--pac-cold", Error::PacCold),
+                ("--pac-cold yes", Error::PacCold),
+                ("--pac-cold ON", Error::PacCold),
+                ("--pac-cold 1", Error::PacCold),
+            ],
+            duplicate: Some(Error::DuplicatePacCold),
         },
         Fork {
             valid: &["--refill-cap 0", "--refill-cap 512", "--refill-cap 8192"],

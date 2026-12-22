@@ -280,6 +280,20 @@ fn sharing_aliases_is_off_unless_asked_for() {
 }
 
 #[test]
+fn cold_pac_paths_are_off_unless_asked_for() {
+    let plain = System::parse("--system").unwrap();
+    assert!(!plain.pac_cold());
+    for (text, on) in [
+        ("--system --pac-cold on", true),
+        ("--system --pac-cold off", false),
+    ] {
+        let options = System::parse(text).unwrap();
+        assert_eq!(options.pac_cold(), on, "{text}");
+        assert_eq!(options.to_string(), text);
+    }
+}
+
+#[test]
 fn the_tlbi_keep_is_off_unless_asked_for_and_its_check_needs_it() {
     let plain = System::parse("--system").unwrap();
     assert_eq!(plain.tlbi_keep(), (false, false));
