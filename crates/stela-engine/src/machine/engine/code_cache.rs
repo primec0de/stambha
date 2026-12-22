@@ -895,6 +895,19 @@ impl<H: Host, D: Devices> Machine<H, D> {
         }
     }
 
+    /// Place the slow paths of blocks' PAC terminals after their exits
+    /// (`--pac-cold on`), before anything is compiled. Off leaves every
+    /// block as before.
+    pub fn set_pac_cold(&mut self, on: bool) {
+        if self.pac_cold != on {
+            self.pac_cold = on;
+            // What blocks compile for, and the contexts the store keys
+            // them by, change with it.
+            self.preparations.clear();
+            self.stored_contexts.clear();
+        }
+    }
+
     /// Install native `bytes`: in the board's arena when it has one, else
     /// in the host's. `retire` lets a full ring take away its oldest part's
     /// code to make room, for a caller outside the board's lock: a block's

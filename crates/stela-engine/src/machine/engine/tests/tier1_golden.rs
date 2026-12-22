@@ -387,6 +387,81 @@ fn lines() -> Vec<String> {
     lines
 }
 
+/// `--pac-cold on` moves nothing but the slow path of an authenticated
+/// return or branch: every block that ends otherwise is the plain compile
+/// byte for byte. One that does ends its exits where its own code says
+/// (`chain::through_exits`), with its dynamic exit there, runs no jump over
+/// the path, keeps the plain block's exits, rows and hot code before the
+/// path, and stores and relocates as any block.
+#[test]
+fn cold_pac_paths_follow_the_exits_and_move_nothing_else() {
+    use stela_compiler::x86_64::chain;
+    let mut moved = 0;
+    for index in 0..CASES {
+        let (words, pc) = case(index);
+        let source: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        for options in variants() {
+            let plain = stela_compiler::compile(&source, GuestAddress(pc), &options);
+            let cold =
+                stela_compiler::compile(&source, GuestAddress(pc), &options.with_pac_cold(true));
+            let (Ok(plain), Ok(cold)) = (&plain, &cold) else {
+                assert!(plain.is_err() && cold.is_err(), "{index}");
+                continue;
+            };
+            let code = &cold.native.x86_64_code;
+            let exits = chain::through_exits(code);
+            let ends = chain::without_failures(code);
+            assert_eq!(
+                chain::through_exits(&plain.native.x86_64_code),
+                chain::without_failures(&plain.native.x86_64_code),
+                "{index}: no plain block ends as one with a path"
+            );
+            if exits.len() == ends.len() {
+                assert_eq!(
+                    digest(&Ok(cold.clone())),
+                    digest(&Ok(plain.clone())),
+                    "{index}"
+                );
+                continue;
+            }
+            moved += 1;
+            assert_eq!(cold.source_bytes, plain.source_bytes, "{index}");
+            assert_eq!(cold.region, plain.region, "{index}");
+            assert_eq!(cold.native.source_map, plain.native.source_map, "{index}");
+            assert_eq!(cold.cold, plain.cold, "{index}");
+            // Up to the last instruction, the code differs only in where
+            // jumps to what follows go: it has the plain code's length.
+            assert!(exits.len() < plain.native.x86_64_code.len(), "{index}");
+            let named = |block: &stela_compiler::block::CompiledBlock| -> Vec<_> {
+                let exits = block.direct_exits.iter();
+                exits
+                    .map(|exit| (exit.target, exit.kind, exit.skipped))
+                    .collect()
+            };
+            assert_eq!(named(cold), named(plain), "{index}");
+            assert_eq!(
+                cold.fault_recovery.len(),
+                plain.fault_recovery.len(),
+                "{index}"
+            );
+            let first = cold
+                .direct_exits
+                .iter()
+                .map(|exit| exit.offset - chain::link_slot(Some(pc), exit.target, exit.kind))
+                .min();
+            let end = first.unwrap_or(exits.len());
+            assert!(
+                chain::is_dynamic_exit_of_any_kind(&code[end - chain::DYNAMIC_EXIT_BYTES..end]),
+                "{index}: the transfer's exit"
+            );
+        }
+    }
+    assert!(
+        moved > 20,
+        "{moved} blocks end with an authenticated branch"
+    );
+}
+
 /// `--share-aliases on` compiles the corpus position independent wherever
 /// it can (`Options::with_position_independent`): such a block compiled at
 /// the shared cache's two slides, 0xdf88000 apart, is one copy, the same

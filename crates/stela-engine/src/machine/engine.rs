@@ -1059,6 +1059,9 @@ pub struct Machine<H: Host, D: Devices> {
     /// One translation for every alias of physical code
     /// (`--share-aliases on`, [`share_aliases`]).
     share: share_aliases::Share,
+    /// Blocks place their PAC terminals' slow paths after their exits
+    /// (`--pac-cold on`, [`Machine::set_pac_cold`]).
+    pac_cold: bool,
     /// The pages forgotten contexts had taken last, by half and key: a
     /// context made anew for the key walks them again at once
     /// ([`Self::refill_pages`]).
@@ -1590,6 +1593,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
             whole_tlbi_next: None,
             tlbi_keep: tlbi_keep::TlbiKeep::default(),
             share: share_aliases::Share::default(),
+            pac_cold: false,
             pending_refills: BTreeMap::new(),
             refills: Vec::new(),
             refill_marks: BTreeMap::new(),

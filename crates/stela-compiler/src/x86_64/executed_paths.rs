@@ -6,7 +6,8 @@
 //! it, so loads and pointer chasing stay mapped; the anchors point at zeroed
 //! areas with the most chain budget, PAC instructions run the cipher
 //! inline where the host has AES-NI, as the engine's blocks do, and the
-//! pointer-authentication routine returns its input. `DENSITY_OUT` gets, per block, a `B` line
+//! pointer-authentication routine returns its input. `DENSITY_PAC_COLD=1`
+//! compiles as `--pac-cold on` does. `DENSITY_OUT` gets, per block, a `B` line
 //! (PC, weight, exit, host instructions executed inline, out of line and
 //! outside the block, the loop's count, the instructions retired and
 //! whether it is a region) and per guest instruction an `S` line (its word, how
@@ -138,6 +139,7 @@ fn options_with(regions: bool) -> Options {
     )
     .with_memory_checks(checks)
     .with_native_system(system)
+    .with_pac_cold(std::env::var("DENSITY_PAC_COLD").is_ok_and(|on| on == "1"))
 }
 
 fn map(bytes: usize) -> *mut u8 {

@@ -595,8 +595,9 @@ fn blocks_compute_what_the_engine_computes() {
 /// with what the engine's exit gives: every instruction key, the register,
 /// zero and SP modifiers, signed, corrupted and unsigned targets, enabled,
 /// disabled and closed keys, every PAC version and regime, through the
-/// cipher and through the memo. What the engine does not complete leaves at
-/// the instruction with its PAC exit, X30 unchanged.
+/// cipher and through the memo, with the slow path before the transfer and
+/// after the exits. What the engine does not complete leaves at the
+/// instruction with its PAC exit, X30 unchanged.
 #[test]
 fn blocks_complete_branch_forms_as_the_engine_does() {
     use stela_compiler::x86_64::chain;
@@ -627,7 +628,10 @@ fn blocks_complete_branch_forms_as_the_engine_does() {
     .flatten()
     .collect();
     let mut checked = [0usize; 2];
-    for cells in paths {
+    for (cells, cold) in paths
+        .iter()
+        .flat_map(|&cells| [(cells, false), (cells, true)])
+    {
         for (word, key, target, modifier_register, kind) in forms {
             let options = stela_compiler::Options::new(
                 BlockProfile::new(Features::SYSTEM_MODE),
@@ -636,7 +640,8 @@ fn blocks_complete_branch_forms_as_the_engine_does() {
             .with_native_system(NativeSystem {
                 pointer: Some(cells),
                 ..NativeSystem::NONE
-            });
+            })
+            .with_pac_cold(cold);
             let block = CompilationPlan::new(&word.to_le_bytes(), GuestAddress(PC), &options)
                 .unwrap()
                 .compile()
@@ -644,7 +649,7 @@ fn blocks_complete_branch_forms_as_the_engine_does() {
             let code = &block.native.x86_64_code;
             // The engine finds the exit to the target where RET and BR put
             // theirs (a linked BLR's ends with its continuation).
-            let ending = chain::without_failures(code);
+            let ending = chain::through_exits(code);
             let ending = &ending[ending.len() - chain::DYNAMIC_EXIT_BYTES..];
             assert!(
                 kind == ExitKind::Call || chain::is_dynamic_exit(ending, kind),
@@ -702,7 +707,7 @@ fn blocks_complete_branch_forms_as_the_engine_does() {
                                 let before = state.x;
                                 let exit = code.run(&mut state);
                                 let what = format!(
-                                    "{word:#x} {version:?} tcr={tcr:#x} {enable:?} {operand:#x} cipher={:?}",
+                                    "{word:#x} {version:?} tcr={tcr:#x} {enable:?} {operand:#x} cipher={:?} cold={cold}",
                                     cells.cipher
                                 );
                                 let mut after = before;

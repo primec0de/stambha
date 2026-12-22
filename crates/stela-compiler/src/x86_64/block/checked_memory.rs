@@ -76,7 +76,7 @@ pub(crate) fn emit(
             crate::CompileErrorKind::UnexpectedMemoryBranch,
         ));
     }
-    super::emit_terminal(
+    let left = super::emit_terminal(
         &mut block.x86_64_code,
         &mut block.source_map,
         terminal,
@@ -89,8 +89,10 @@ pub(crate) fn emit(
             target,
             zero_branch: None,
             sharing: false,
+            pac_cold: false,
         },
     );
+    debug_assert!(left.is_none(), "no PAC terminal completes here");
     if let Some(profile) = profile
         && let Some((_, terminal)) = terminal
         && let Some(traffic) = crate::block::profile::terminal_traffic(terminal)

@@ -679,6 +679,7 @@ impl CompilationPlan {
                     options.native_system(),
                     parsed.region,
                     options.position_independent(),
+                    options.pac_cold(),
                 )
             } else {
                 (
