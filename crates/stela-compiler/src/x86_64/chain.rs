@@ -4709,6 +4709,43 @@ pub fn without_failures(code: &[u8]) -> &[u8] {
     &code[..code.len() - failures.count() * UD2.len()]
 }
 
+/// What ends a slow path placed after a block's exits, past its length in
+/// a little-endian `u16`. A block without one ends with an exit's return, a
+/// `ret`, so its code never ends like this.
+const PATH_MARK: [u8; 2] = [0xcc, 0xcc];
+/// Bytes of a slow path's length and [`PATH_MARK`].
+const PATH_END_BYTES: usize = 2 + PATH_MARK.len();
+
+/// What follows a slow path of `bytes` placed after a block's exits, for
+/// [`through_exits`] to find where it starts. It never runs.
+pub(crate) fn path_end(bytes: usize) -> [u8; PATH_END_BYTES] {
+    let [low, high] = u16::try_from(bytes).expect("a short path").to_le_bytes();
+    [low, high, PATH_MARK[0], PATH_MARK[1]]
+}
+
+/// `code` through its last exit: without the check failures that end a
+/// block and the PAC terminal's slow path before them
+/// (`pointer::inline::place_after_exits`), which ends with its PAC exit and
+/// a [`path_end`]. The code itself says where the path is, so a stored
+/// block needs no field for it.
+pub fn through_exits(code: &[u8]) -> &[u8] {
+    let code = without_failures(code);
+    let path = || {
+        let (path, end) = code.split_last_chunk::<PATH_END_BYTES>()?;
+        let [low, high, mark @ ..] = *end;
+        let start = path
+            .len()
+            .checked_sub(usize::from(u16::from_le_bytes([low, high])))?;
+        let exit = path[start..].last_chunk::<DIRECT_EXIT_BYTES>()?;
+        (mark == PATH_MARK
+            && direct_exit_of(exit).is_some_and(|(_, word)| {
+                word == ExitWord::from(ExitKind::PointerAuthentication).encoded()
+            }))
+        .then_some(&code[..start])
+    };
+    path().unwrap_or(code)
+}
+
 /// `jmp rel32` at host address `at` to `to`, or `None` out of reach.
 pub fn jump(at: u64, to: u64) -> Option<[u8; JUMP_BYTES]> {
     let relative = relative(at + JUMP_BYTES as u64, to)?.to_le_bytes();

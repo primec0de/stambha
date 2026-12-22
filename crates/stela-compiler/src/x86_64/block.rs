@@ -54,7 +54,7 @@ pub(crate) fn align_exits(
         DYNAMIC_EXIT_BYTES, align_direct_exit, align_dynamic_exit, align_link_slot,
         align_relative_exit,
     };
-    let mut terminal = super::chain::without_failures(code).len();
+    let mut terminal = super::chain::through_exits(code).len();
     for exit in exits {
         let slot = super::chain::link_slot(linked, exit.target, exit.kind);
         if slot != 0 {
@@ -141,6 +141,7 @@ pub(crate) fn emit_ordinary_for_target(
             region: false,
             position_independent: false,
             sharing: false,
+            pac_cold: false,
         },
         super::MemoryChecks::DEFAULT,
         super::NativeSystem::NONE,
@@ -169,6 +170,7 @@ pub(crate) fn emit_frame_loop(
             region: false,
             position_independent: false,
             sharing: false,
+            pac_cold: false,
         },
         super::MemoryChecks::DEFAULT,
         super::NativeSystem::NONE,
@@ -214,6 +216,7 @@ pub(crate) fn emit_for_target(
             region: false,
             position_independent: false,
             sharing: false,
+            pac_cold: false,
         },
         checks,
         super::NativeSystem::NONE,
@@ -243,6 +246,7 @@ pub(crate) fn emit_system_mode(
         native,
         false,
         false,
+        false,
     );
     (block, recovery)
 }
@@ -265,7 +269,8 @@ pub(crate) struct Shape {
 /// [`emit_system_mode`], and the block's [`Shape`]; with `region`, the
 /// instructions are a region's ([`crate::block::region`]); with `sharing`,
 /// `--share-aliases on` is active for this compilation even though this block
-/// itself is not emitted position independent.
+/// itself is not emitted position independent; with `pac_cold`, a PAC
+/// terminal's slow path follows the exits (`Options::with_pac_cold`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_system_mode_looped(
     instructions: &[Instruction],
@@ -276,6 +281,7 @@ pub(crate) fn emit_system_mode_looped(
     native: super::NativeSystem,
     region: bool,
     sharing: bool,
+    pac_cold: bool,
 ) -> (NativeBlock, Vec<crate::block::FaultRecovery>, Shape) {
     // Guest registers stay in host registers (`x86_64::pinned`), which the
     // engine's fault settlement reads. Pure spans can temporarily keep other
@@ -300,6 +306,7 @@ pub(crate) fn emit_system_mode_looped(
             region,
             position_independent: false,
             sharing,
+            pac_cold,
         },
         super::MemoryChecks {
             guest_range: true,
@@ -340,6 +347,9 @@ pub(crate) fn emit_system_mode_position_independent(
             region: false,
             position_independent: true,
             sharing: true,
+            // No PAC terminal is position independent
+            // ([`relocatable_terminal`]).
+            pac_cold: false,
         },
         super::MemoryChecks {
             guest_range: true,
@@ -555,6 +565,9 @@ struct RegionPolicy {
     /// overwrite `GuestState::page_base` with the return address's page
     /// ([`super::chain::paired_tail_for`]) and cross-page calls must not pair.
     sharing: bool,
+    /// A PAC terminal's slow path follows the exits
+    /// (`Options::with_pac_cold`).
+    pac_cold: bool,
 }
 
 /// The final address of a flagless ADD that overwrites its adjacent ADR(P).
@@ -602,6 +615,7 @@ fn emit_selected(
         region,
         position_independent,
         sharing,
+        pac_cold,
     } = regions;
     let region = region.then(|| edges::Region::plan(instructions, terminal));
     let mut fault_recovery = vec![];
@@ -1811,6 +1825,8 @@ fn emit_selected(
     let mut second_rows = vec![];
     // A region's direct exits, as it lays them out.
     let mut region_exits = None;
+    // What a PAC terminal leaves to place after the exits.
+    let mut terminal_path = None;
     if let (Some(_), Some((_, Terminator::Branch(operation)))) = (self_loop, terminal) {
         second_rows = block.source_map.split_off(loop_exits.first_rows);
         let (entry, conditional) = match *operation {
@@ -1958,7 +1974,7 @@ fn emit_selected(
                     (rax, flags_live) = (super::Rax::Unknown, false);
                 }
                 let at = code.len();
-                emit_terminal(
+                terminal_path = emit_terminal(
                     code,
                     &mut block.source_map,
                     terminal,
@@ -1971,6 +1987,7 @@ fn emit_selected(
                         target,
                         zero_branch,
                         sharing,
+                        pac_cold,
                     },
                 );
                 exits = terminal_exits(
@@ -1996,7 +2013,7 @@ fn emit_selected(
         debug_assert!(region_pending.forward.is_empty(), "every landing bound");
         region_exits = Some(exits);
     } else {
-        emit_terminal(
+        terminal_path = emit_terminal(
             code,
             &mut block.source_map,
             terminal,
@@ -2009,6 +2026,7 @@ fn emit_selected(
                 target,
                 zero_branch,
                 sharing,
+                pac_cold,
             },
         );
     }
@@ -2023,6 +2041,9 @@ fn emit_selected(
             Some(exits) => exits.push(region_exit(&mut asm, target, word)),
             None => direct_exit_with(&mut asm, target, word),
         }
+    }
+    if let (Some(path), Some(cells)) = (terminal_path, native.pointer) {
+        super::pointer::inline::place_after_exits(code, path, cells);
     }
     code.place_failures();
     if fault_table && !second_rows.is_empty() {
@@ -2726,8 +2747,9 @@ pub(crate) fn successor_exits(
         .iter()
         .map(|(_, target)| slot(*target) + exit_bytes)
         .sum();
-    // Check failures end the code, after every exit's RET.
-    let mut end = super::chain::without_failures(&native.x86_64_code).len() - side_bytes;
+    // A PAC terminal's slow path and check failures end the code, after
+    // every exit's RET.
+    let mut end = super::chain::through_exits(&native.x86_64_code).len() - side_bytes;
     let mut exits = terminal_exits(
         &native.x86_64_code[..end],
         terminal,
@@ -2876,14 +2898,20 @@ struct TerminalContext {
     target: crate::TargetCpu,
     zero_branch: Option<Cond>,
     sharing: bool,
+    /// Leave a PAC terminal's slow path to the caller
+    /// (`Options::with_pac_cold`).
+    pac_cold: bool,
 }
 
+/// The code of `terminal`, or of the fallthrough of a block without one:
+/// what a PAC terminal leaves to the caller
+/// ([`super::pointer::inline::place_after_exits`]) under `pac_cold`.
 fn emit_terminal(
     code: &mut Code,
     source_map: &mut Vec<(GuestAddress, usize)>,
     terminal: Option<&(GuestAddress, Terminator)>,
     context: TerminalContext,
-) {
+) -> Option<super::pointer::inline::Slow> {
     let TerminalContext {
         fallthrough,
         native,
@@ -2893,7 +2921,9 @@ fn emit_terminal(
         target,
         zero_branch,
         sharing,
+        pac_cold,
     } = context;
+    let mut left = None;
     if let Some((pc, terminal)) = terminal {
         source_map.push((*pc, code.len()));
         code.set_instruction(source_map.len() - 1);
@@ -2932,11 +2962,12 @@ fn emit_terminal(
                 if let Some((cells, kind)) = transfer {
                     // RETA*, BRA* and BLRA* authenticate in line, then
                     // branch as RET, BR and BLR do.
-                    super::pointer::inline::authenticate_transfer(
+                    left = super::pointer::inline::authenticate_transfer(
                         code,
                         request.operation,
                         *pc,
                         cells,
+                        pac_cold,
                     );
                     register_transfer(code, kind, fallthrough, source_map.len(), sharing);
                 } else {
@@ -3000,6 +3031,7 @@ fn emit_terminal(
     } else {
         direct_exit(code, fallthrough, ExitKind::Fallthrough);
     }
+    left
 }
 
 /// The exit of BR, BLR or RET (`kind`) to the target in RAX, from a block

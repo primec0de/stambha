@@ -1407,6 +1407,13 @@ fn run_machine<H: Host>(
             "TLBI KEEP off: --tlbi-verify-check does nothing without --tlbi-keep on\n"
         ));
     }
+    machine.set_pac_cold(options.pac_cold());
+    if options.pac_cold() {
+        output::arguments(format_args!(
+            "PAC COLD on (--pac-cold on): what authenticated returns and branches leave to the \
+             PAC service lies after their blocks' exits; the store keys them apart from off\n"
+        ));
+    }
     machine.set_share_aliases(options.share_aliases());
     if options.share_aliases() {
         output::arguments(format_args!(

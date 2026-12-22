@@ -97,6 +97,7 @@ pub struct Options {
     checks: x86_64::MemoryChecks,
     native: x86_64::NativeSystem,
     position_independent: bool,
+    pac_cold: bool,
 }
 
 impl Options {
@@ -109,6 +110,7 @@ impl Options {
             checks: x86_64::MemoryChecks::DEFAULT,
             native: x86_64::NativeSystem::NONE,
             position_independent: false,
+            pac_cold: false,
         }
     }
     /// The guest's scalable specialization, which [`block::Features::CONTEXT`]
@@ -158,6 +160,19 @@ impl Options {
             position_independent,
             ..self
         }
+    }
+
+    /// Place what a block's RETA*, BRA* or BLRA* leaves to the PAC service
+    /// after the block's exits rather than between the authentication and
+    /// the transfer (`x86_64::pointer::inline`): the block then runs on from
+    /// one to the other with no jump over it. Only the direct system-mode
+    /// profile completes those in line.
+    pub const fn with_pac_cold(self, pac_cold: bool) -> Self {
+        Self { pac_cold, ..self }
+    }
+
+    pub const fn pac_cold(&self) -> bool {
+        self.pac_cold
     }
 
     pub const fn profile(&self) -> block::BlockProfile {

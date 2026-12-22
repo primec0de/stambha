@@ -71,6 +71,16 @@ impl ParseState<'_> {
                     return Err(Error::DuplicateShareAliases);
                 }
             }
+            PAC_COLD => {
+                let on = match value() {
+                    Some("on") => true,
+                    Some("off") => false,
+                    _ => return Err(Error::PacCold),
+                };
+                if options.pac_cold.replace(on).is_some() {
+                    return Err(Error::DuplicatePacCold);
+                }
+            }
             I915_GUC => {
                 let setting = value()
                     .and_then(crate::intel_guc::Setting::parse)

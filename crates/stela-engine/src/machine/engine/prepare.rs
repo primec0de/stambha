@@ -42,6 +42,8 @@ pub struct Preparation {
     /// Compile blocks position independent where they can
     /// (`--share-aliases on`).
     position_independent: bool,
+    /// Place PAC terminals' slow paths after the exits (`--pac-cold on`).
+    pac_cold: bool,
     /// [`Self::context`] of the lower and upper halves' address classes,
     /// which every fetch page lies in: each install of a block prepared
     /// elsewhere checks it.
@@ -113,6 +115,7 @@ impl Preparation {
             scalable,
             system,
             position_independent: false,
+            pac_cold: false,
             contexts: [Digest::default(); 2],
         };
         preparation.contexts = HALVES.map(|class| preparation.describe(class));
@@ -124,6 +127,15 @@ impl Preparation {
     /// contexts then differ: the store never gives its blocks for another.
     pub(super) fn with_position_independent(mut self, position_independent: bool) -> Self {
         self.position_independent = position_independent;
+        self.contexts = HALVES.map(|class| self.describe(class));
+        self
+    }
+
+    /// The same preparation placing PAC terminals' slow paths after the
+    /// blocks' exits (`stela_compiler::Options::with_pac_cold`), whose
+    /// contexts then differ: the store keys the two layouts apart.
+    pub(super) fn with_pac_cold(mut self, pac_cold: bool) -> Self {
+        self.pac_cold = pac_cold;
         self.contexts = HALVES.map(|class| self.describe(class));
         self
     }
@@ -194,6 +206,7 @@ impl Preparation {
             scalable,
             system,
             position_independent,
+            pac_cold,
             contexts: _,
         } = self;
         let mut described = format!(
@@ -204,6 +217,9 @@ impl Preparation {
         // Off, the description is the one every earlier store keyed by.
         if *position_independent {
             described.push_str(" position-independent");
+        }
+        if *pac_cold {
+            described.push_str(" pac-cold");
         }
         Digest::of(described.as_bytes())
     }
@@ -241,6 +257,7 @@ impl Preparation {
             .with_memory_checks(self.checks)
             .with_native_system(self.system)
             .with_position_independent(self.position_independent)
+            .with_pac_cold(self.pac_cold)
     }
 
     /// Prepare the block at `pc` from the admitted window `source`, which
@@ -445,5 +462,20 @@ mod tests {
             ..description
         };
         assert!(Preparation::from_description(&split).is_err());
+    }
+
+    /// Cold PAC paths key their blocks apart in the store, and off keeps
+    /// the contexts every earlier store keyed by.
+    #[test]
+    fn cold_pac_paths_have_contexts_of_their_own() {
+        let off = test_preparation();
+        let unchanged = test_preparation().with_pac_cold(false);
+        let on = test_preparation().with_pac_cold(true);
+        for page in [0, !0xfff] {
+            assert_eq!(unchanged.context(page), off.context(page));
+            assert_ne!(on.context(page), off.context(page));
+        }
+        assert!(on.options().pac_cold());
+        assert!(!off.options().pac_cold());
     }
 }

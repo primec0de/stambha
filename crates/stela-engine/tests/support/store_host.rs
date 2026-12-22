@@ -24,8 +24,9 @@ const GUARD: usize = 16 * PAGE;
 
 struct Region {
     address: u64,
+    bytes: usize,
     guard: usize,
-    readable: [Cell<bool>; PAGES],
+    readable: Vec<Cell<bool>>,
 }
 impl Drop for Region {
     fn drop(&mut self) {
@@ -33,7 +34,7 @@ impl Drop for Region {
         // SAFETY: this owner reserved the complete OS mapping, guards
         // included, and all clones keeping its address have dropped before
         // this final Rc owner.
-        let unmapped = unsafe { libc::munmap(reservation, self.guard + BYTES + self.guard) };
+        let unmapped = unsafe { libc::munmap(reservation, self.guard + self.bytes + self.guard) };
         assert_eq!(unmapped, 0);
     }
 }
@@ -41,7 +42,7 @@ impl Region {
     fn offset(&self, address: u64, bytes: usize) -> Option<usize> {
         let offset = usize::try_from(address.checked_sub(self.address)?).ok()?;
         let end = offset.checked_add(bytes)?;
-        if end > BYTES {
+        if end > self.bytes {
             return None;
         }
         if bytes != 0 && (offset / PAGE..=(end - 1) / PAGE).any(|page| !self.readable[page].get()) {
@@ -80,13 +81,22 @@ impl Mapping {
     /// multiple: real code reaches PC-relative data far past [`GUARD`].
     #[allow(dead_code, reason = "not every test that includes this host uses it")]
     pub fn guarded(guard: usize) -> Result<Self> {
-        ensure!(guard.is_multiple_of(PAGE), "guard of whole pages");
+        Self::sized(BYTES, guard)
+    }
+
+    /// A mapping of `bytes`, a page multiple, between guards of `guard`.
+    #[allow(dead_code, reason = "not every test that includes this host uses it")]
+    pub fn sized(bytes: usize, guard: usize) -> Result<Self> {
+        ensure!(
+            guard.is_multiple_of(PAGE) && bytes.is_multiple_of(PAGE),
+            "region and guards of whole pages"
+        );
         // SAFETY: a fresh private reservation, never a fixed-address
         // overwrite: inaccessible guards around the region's bytes.
         let reservation = unsafe {
             libc::mmap(
                 core::ptr::null_mut(),
-                guard + BYTES + guard,
+                guard + bytes + guard,
                 libc::PROT_NONE,
                 libc::MAP_PRIVATE | libc::MAP_ANON,
                 -1,
@@ -100,20 +110,21 @@ impl Mapping {
         );
         let address = reservation as u64 + guard as u64;
         // SAFETY: the region's bytes inside the reservation just made.
-        if unsafe { libc::mprotect(address as *mut _, BYTES, libc::PROT_READ | libc::PROT_WRITE) }
+        if unsafe { libc::mprotect(address as *mut _, bytes, libc::PROT_READ | libc::PROT_WRITE) }
             != 0
         {
             let error = std::io::Error::last_os_error();
             // SAFETY: the reservation above, which nothing else refers to.
-            unsafe { libc::munmap(reservation, guard + BYTES + guard) };
+            unsafe { libc::munmap(reservation, guard + bytes + guard) };
             anyhow::bail!("map test RAM: {error}");
         }
         let mapping = Self(
             address,
             Rc::new(Region {
                 address,
+                bytes,
                 guard,
-                readable: std::array::from_fn(|_| Cell::new(true)),
+                readable: vec![Cell::new(true); bytes / PAGE],
             }),
         );
         ensure!(
@@ -134,7 +145,9 @@ impl Mapping {
         ensure!(
             offset.is_multiple_of(PAGE)
                 && bytes.is_multiple_of(PAGE)
-                && offset.checked_add(bytes).is_some_and(|end| end <= BYTES),
+                && offset
+                    .checked_add(bytes)
+                    .is_some_and(|end| end <= self.1.bytes),
             "protection range"
         );
         let flags = if readable {
@@ -170,7 +183,7 @@ impl Tables {
         };
         tables.root = tables.allocate();
         for region in regions {
-            for offset in (0..BYTES).step_by(PAGE) {
+            for offset in (0..region.bytes).step_by(PAGE) {
                 let address = region.address + offset as u64;
                 let mut current = tables.root;
                 for shift in [39, 30, 21] {
@@ -238,6 +251,8 @@ struct Executable {
 }
 const EXECUTABLE_BYTES: usize = 1 << 20;
 const INSTALL_ALIGNMENT: usize = 16;
+/// The host's large page.
+const LARGE_PAGE: usize = 2 << 20;
 impl Drop for Executable {
     fn drop(&mut self) {
         assert_eq!(
@@ -254,8 +269,60 @@ pub struct NativeHost {
     runner: NativeRunner,
     entry: NativeMapping,
     vector: u64,
+    /// EL1 code may take exceptions of its own ([`Self::allow_exceptions`]).
+    exceptions: bool,
 }
 impl NativeHost {
+    /// Install into one mapping of `bytes`, a multiple of [`LARGE_PAGE`],
+    /// on the host's large pages where it grants them, as the boot host's
+    /// arena is, before the machine installs anything: a program whose code
+    /// outgrows the host's ITLB on small pages then does not wait for it.
+    #[allow(dead_code, reason = "not every test that includes this host uses it")]
+    pub fn reserve_code(&mut self, bytes: usize) {
+        assert!(self.code.is_empty() && bytes.is_multiple_of(LARGE_PAGE));
+        // SAFETY: a private reservation with room to align, trimmed to the
+        // aligned extent this host then owns; the advice has no effect on
+        // its contents.
+        let address = unsafe {
+            let raw = libc::mmap(
+                core::ptr::null_mut(),
+                bytes + LARGE_PAGE,
+                libc::PROT_READ | libc::PROT_EXEC,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            );
+            assert_ne!(raw, libc::MAP_FAILED, "reserve the code arena");
+            let start = (raw as usize).next_multiple_of(LARGE_PAGE);
+            let head = start - raw as usize;
+            if head > 0 {
+                assert_eq!(libc::munmap(raw, head), 0);
+            }
+            if LARGE_PAGE > head {
+                assert_eq!(
+                    libc::munmap((start + bytes) as *mut _, LARGE_PAGE - head),
+                    0
+                );
+            }
+            libc::madvise(start as *mut _, bytes, libc::MADV_HUGEPAGE);
+            start as u64
+        };
+        self.code.push(Executable {
+            address,
+            bytes,
+            used: 0,
+        });
+        self.runner
+            .set_ranges(vec![(address, address + bytes as u64)]);
+    }
+
+    /// Let the program take exceptions from EL1 too: it brings the vectors
+    /// for them.
+    #[allow(dead_code, reason = "not every test that includes this host uses it")]
+    pub fn allow_exceptions(&mut self) {
+        self.exceptions = true;
+    }
+
     pub fn lower_synchronous(&self) -> u64 {
         self.vector + 0x400
     }
@@ -409,7 +476,7 @@ impl Host for NativeHost {
                 let cause = fault.check_cause().unwrap_or_else(|| {
                     let permission = self.regions.iter().any(|region| {
                         fault.address >= region.address
-                            && fault.address < region.address + BYTES as u64
+                            && fault.address < region.address + region.bytes as u64
                     });
                     FaultCause::Guest(mmu::Fault {
                         kind: if permission {
@@ -429,7 +496,10 @@ impl Host for NativeHost {
     }
     fn report(&mut self, event: &stela_engine::machine::Event) {
         if let stela_engine::machine::Event::Exception { from_el, .. } = event {
-            assert_eq!(*from_el, 0, "unexpected test-kernel exception: {event:?}");
+            assert!(
+                *from_el == 0 || self.exceptions,
+                "unexpected test-kernel exception: {event:?}"
+            );
         }
     }
     fn set_regime(&mut self, _: &Regime) {}
@@ -509,6 +579,7 @@ pub fn machine(
         runner: NativeRunner::new(vec![])?,
         entry: NativeMapping::new(&stela_compiler::x86_64::pinned::entry())?,
         vector: vector.0,
+        exceptions: false,
     };
     let mut machine = Machine::new(cpu, host, NoDevices, profile, target);
     machine.set_breakpoints(&[

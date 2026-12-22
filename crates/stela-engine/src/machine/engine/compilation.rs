@@ -1553,7 +1553,8 @@ impl<H: Host, D: Devices> Machine<H, D> {
                     ..variant.system
                 },
             )
-            .with_position_independent(self.share.on),
+            .with_position_independent(self.share.on)
+            .with_pac_cold(self.pac_cold),
         );
         self.preparations.insert(variant, preparation.clone());
         preparation
@@ -1694,7 +1695,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
             .iter()
             .map(|exit| exit.offset - chain::link_slot(Some(pc), exit.target, exit.kind))
             .min()
-            .unwrap_or(chain::without_failures(code_bytes).len());
+            .unwrap_or(chain::through_exits(code_bytes).len());
         let code_bytes = &code_bytes[..terminal_end];
         let mut dynamic_site = (!single
             && dynamic_branch(terminal).is_some_and(|(kind, _)| {
@@ -1916,8 +1917,9 @@ impl<H: Host, D: Devices> Machine<H, D> {
 
     /// Describe block `code` at `pc`, `bytes` long, to the host under step
     /// timing ([`super::Host::profile_code`]): its cold code, its direct
-    /// exits with their link slots, the dynamic exit ending its terminal and
-    /// the check failures after its exits; the rest is inline.
+    /// exits with their link slots, the dynamic exit ending its terminal, a
+    /// PAC terminal's slow path after its exits (cold) and the check
+    /// failures; the rest is inline.
     fn profile_block(
         &mut self,
         code: NativeCode,
@@ -1929,8 +1931,10 @@ impl<H: Host, D: Devices> Machine<H, D> {
         use step_timing::CodeRegion::{Cold, Exit, Link};
         let mut spans = Vec::with_capacity(2 * direct_exits.len() + 3);
         spans.push((cold.0, cold.1, Cold));
-        let mut terminal_end = chain::without_failures(bytes).len();
-        spans.push((terminal_end as u32, bytes.len() as u32, Exit));
+        let mut terminal_end = chain::through_exits(bytes).len();
+        let failures = chain::without_failures(bytes).len();
+        spans.push((terminal_end as u32, failures as u32, Cold));
+        spans.push((failures as u32, bytes.len() as u32, Exit));
         for exit in direct_exits {
             let slot = chain::link_slot(Some(pc), exit.target, exit.kind);
             let start = exit.offset - slot;

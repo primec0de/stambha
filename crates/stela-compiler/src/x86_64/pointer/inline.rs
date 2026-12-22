@@ -19,7 +19,9 @@
 //! authenticates the target in line ([`authenticate_transfer`]) and then
 //! takes the exit BR, BLR or RET takes to a target in RAX, linking X30 first
 //! for BLRA* ([`transfer`]). What it does not complete leaves at the
-//! instruction with the PAC exit the block ended with before.
+//! instruction with the PAC exit the block ended with before. That path
+//! lies between the two behind a jump, or after the block's exits
+//! (`Options::with_pac_cold`), out of what a running block fetches.
 use super::{Finish, Form, Lookup, Routine, call_service, lookup, unopened};
 use crate::x86_64::asm::{Code, Patch, Size, resolve};
 use crate::{
@@ -73,13 +75,14 @@ pub fn transfer(operation: Operation) -> Option<ExitKind> {
 /// or what the cipher leaves to it; what it does not complete leaves at
 /// the instruction with a PAC exit, the instructions before it retired.
 /// The service call lies between the computation and the end, behind a
-/// jump.
+/// jump, or with `cold` is left to the caller ([`place_after_exits`]).
 pub(crate) fn authenticate_transfer(
     code: &mut Code,
     operation: Operation,
     pc: GuestAddress,
     cells: Cells,
-) {
+    cold: bool,
+) -> Option<Slow> {
     let form = Form::of(operation)
         .filter(|form| form.completion != Finish::Register)
         .expect("a branch form");
@@ -92,6 +95,14 @@ pub(crate) fn authenticate_transfer(
         }
         None => lookup(&mut asm, form, tags),
     };
+    if cold {
+        let complete = asm.len();
+        return Some(Slow {
+            pc,
+            service: Some((form, computed, complete)),
+            exits: vec![],
+        });
+    }
     let complete = asm.jmp();
     let (disabled, modifier) = unopened(&mut asm, computed);
     let failed = call_service(&mut asm, form, Routine::Cell(cells.routine), modifier);
@@ -104,9 +115,11 @@ pub(crate) fn authenticate_transfer(
     {
         asm.bind(patch);
     }
+    None
 }
 
-/// What [`emit`] leaves to [`place`] out of line.
+/// What [`emit`] leaves to [`place`] out of line, and
+/// [`authenticate_transfer`] to [`place_after_exits`].
 pub(crate) struct Slow {
     pc: GuestAddress,
     /// The service call of a memo miss, which returns to the completion,
@@ -177,6 +190,15 @@ pub(crate) fn place(code: &mut Code, slow: Slow, cells: Cells) {
     for (patch, complete) in back {
         resolve(code, patch, complete);
     }
+}
+
+/// [`place`] of a block's terminal, `slow`, after the block's exits, with
+/// the length that lets `chain::through_exits` find them before it.
+pub(crate) fn place_after_exits(code: &mut Code, slow: Slow, cells: Cells) {
+    let start = code.len();
+    place(code, slow, cells);
+    let end = super::super::chain::path_end(code.len() - start);
+    code.asm().fixed(&end);
 }
 
 #[cfg(test)]
@@ -311,6 +333,71 @@ mod tests {
         }
         assert_eq!(transfer(decoded(0xd73f_0910)), Some(ExitKind::Call));
         assert_eq!(transfer(decoded(0xd503_237f)), None);
+    }
+
+    /// With `Options::with_pac_cold`, the slow path follows the exits, and
+    /// the code itself says where it starts, before the check failures.
+    #[test]
+    fn cold_paths_follow_the_exits_and_the_code_says_where() {
+        use crate::x86_64::chain::{self, DIRECT_EXIT_BYTES, DYNAMIC_EXIT_BYTES};
+        const LDR: u32 = 0xf940_0000; // ldr x0, [x0]
+        let block = |word: u32, cold| {
+            let source: Vec<u8> = [LDR, word].iter().flat_map(|w| w.to_le_bytes()).collect();
+            let options = Options::new(
+                BlockProfile::new(Features::SYSTEM_MODE),
+                TargetCpu::Baseline,
+            )
+            .with_native_system(crate::x86_64::NativeSystem {
+                pointer: Some(CELLS),
+                ..crate::x86_64::NativeSystem::NONE
+            })
+            .with_pac_cold(cold);
+            crate::compile(&source, GuestAddress(PC), &options).unwrap()
+        };
+        for word in [0xd65f_0fff, 0xd71f_0865, 0xd61f_087f, 0xd73f_0910] {
+            let (plain, cold) = (block(word, false), block(word, true));
+            let ends = |block: &crate::block::CompiledBlock| {
+                let code = &block.native.x86_64_code;
+                (
+                    chain::through_exits(code).len(),
+                    chain::without_failures(code).len(),
+                    code.len(),
+                )
+            };
+            let (exits, failures, end) = ends(&plain);
+            assert_eq!(exits, failures, "{word:#x}");
+            assert!(end > failures, "{word:#x}: a check failure");
+            let (cold_exits, cold_failures, cold_end) = ends(&cold);
+            assert!(cold_exits < cold_failures, "{word:#x}");
+            assert_eq!(cold_end - cold_failures, end - failures, "{word:#x}");
+            // The jump over the path is gone, and its length and mark are
+            // there instead.
+            assert_eq!(cold_end + 5, end + 4, "{word:#x}");
+            let code = &cold.native.x86_64_code;
+            let path = &code[cold_exits..cold_failures - 4];
+            let [cell, _] = super::super::service_call_ends(CELLS.routine, 0);
+            assert!(path.windows(cell.len()).any(|bytes| bytes == cell));
+            assert!(chain::is_direct_exit(
+                &path[path.len() - DIRECT_EXIT_BYTES..],
+                GuestAddress(PC + 4),
+                ExitKind::PointerAuthentication
+            ));
+            match transfer(decoded(word)).unwrap() {
+                // A linked call ends with its frame's continuation.
+                ExitKind::Call => assert!(chain::is_direct_exit(
+                    &code[cold_exits - DIRECT_EXIT_BYTES..cold_exits],
+                    GuestAddress(PC + 8),
+                    chain::ExitWord {
+                        kind: ExitKind::Fallthrough,
+                        skipped: 2
+                    }
+                )),
+                kind => assert!(chain::is_dynamic_exit(
+                    &code[cold_exits - DYNAMIC_EXIT_BYTES..cold_exits],
+                    kind
+                )),
+            }
+        }
     }
 
     fn decoded(word: u32) -> Operation {

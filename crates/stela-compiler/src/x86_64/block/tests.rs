@@ -4138,6 +4138,7 @@ fn non_pi_cross_page_call_does_not_pair_when_sharing_aliases() {
         system,
         false,
         false,
+        false,
     );
     let unshared_exits = successor_exits(
         &unshared,
@@ -4161,6 +4162,7 @@ fn non_pi_cross_page_call_does_not_pair_when_sharing_aliases() {
         system,
         false,
         true,
+        false,
     );
     let shared_exits = successor_exits(
         &shared,
@@ -4188,6 +4190,7 @@ fn non_pi_cross_page_call_does_not_pair_when_sharing_aliases() {
         system,
         false,
         true,
+        false,
     );
     let same_exits = successor_exits(
         &same_shared,
