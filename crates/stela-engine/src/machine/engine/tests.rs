@@ -3510,6 +3510,97 @@ fn hot_exits_out_of_the_page_get_stamped_tails() {
     assert_eq!(machine.host.patches.len(), patches + 2);
 }
 
+/// A hot exit while no stamped cell is free, another PE being in code that
+/// may name the one released last: it keeps its cell tail, its later
+/// samples try again, and once that PE's grace passed they give it the
+/// cell. An eviction of its code and a discard of all code release their
+/// stamped cells the same way, and every one is free in the end.
+#[test]
+fn a_hot_exit_keeps_its_cell_tail_until_a_released_stamped_cells_grace() {
+    const ADD: u32 = 0x9100_0400; // add x0, x0, #1
+    const RET: u32 = 0xd65f_03c0;
+    const ALL: usize = chain::STAMPED_CELLS - 1;
+    let mut words = vec![0; 1026];
+    words[0] = 0x1400_0400; // b .+0x1000
+    words[1024] = ADD;
+    words[1025] = RET;
+    let mut machine = machine(&words);
+    let base = machine.cpu.pc;
+    let exit = |next_pc, kind: ExitKind| NativeExit::Exit {
+        next_pc,
+        kind: kind as u64,
+    };
+    machine.host.exits = vec![
+        exit(base + 0x1000, ExitKind::Direct),
+        exit(base, ExitKind::Return),
+    ];
+    machine.step().unwrap();
+    machine.step().unwrap();
+    let first = machine.code.blocks[0].code.0;
+    let code = &machine.host.installed[first / NATIVE_CODE_STRIDE - 1];
+    let site = chain::direct_patch((first + code.len() - chain::DIRECT_EXIT_BYTES) as u64);
+    // Another PE, inside its section.
+    machine.alone = board::Grace::new(1);
+    machine.alone.enter(0);
+    let other = |index: usize| (1 << 40) + index as u64;
+    {
+        let mut cache = machine.code.cache();
+        for index in 0..ALL {
+            cache
+                .targets
+                .link_hot_cell(other(index), 0x40_0000, None)
+                .unwrap();
+        }
+        cache.targets.release_cells(other(5)..=other(5));
+    }
+    let sample = |machine: &mut Machine<FakeHost, NoDevices>| {
+        let address = {
+            let cache = machine.code.cache();
+            let number = cache.targets.site_cell_number(site).expect("a cell");
+            cache.targets.cell_address(number)
+        };
+        for _ in 0..scheduler::HOT_SAMPLES {
+            machine.cell_samples.push(address);
+        }
+        machine.promote_hot_exits();
+    };
+    let number = |machine: &Machine<FakeHost, NoDevices>| {
+        let cache = machine.code.cache();
+        cache.targets.site_cell_number(site).expect("a cell") as usize
+    };
+    let (patches, cold) = (machine.host.patches.len(), number(&machine));
+    assert!(cold >= chain::STAMPED_CELLS);
+    for tried in 1..=3 {
+        sample(&mut machine);
+        assert_eq!(machine.statistics.promotions_full, tried);
+        assert_eq!(machine.host.patches.len(), patches);
+        assert_eq!(number(&machine), cold);
+    }
+    machine.alone.pass(0);
+    sample(&mut machine);
+    assert_eq!(machine.statistics.promotions_full, 3);
+    assert_eq!(machine.host.patches.len(), patches + 2);
+    assert!(number(&machine) < chain::STAMPED_CELLS);
+    let census = |machine: &Machine<FakeHost, NoDevices>| {
+        let cache = machine.code.cache();
+        let waiting = cache.stamped_limbo.iter().map(|(_, cells)| cells.len());
+        (cache.targets.stamped_census(), waiting.sum::<usize>())
+    };
+    assert_eq!(census(&machine), ([ALL, 0, 0], 0));
+    machine.evict_code(first..first + NATIVE_CODE_STRIDE);
+    assert_eq!(census(&machine), ([ALL - 1, 1, 0], 0));
+    // A machine alone discards its code outright: no PE is in it.
+    machine.alone.leave(0);
+    machine.alone = board::Grace::new(0);
+    machine.discard_blocks();
+    assert_eq!(census(&machine), ([0, ALL, 0], 0));
+    machine
+        .code
+        .cache()
+        .free_stamped_passed(&machine.alone, None);
+    assert_eq!(census(&machine), ([0, 0, ALL], 0));
+}
+
 /// A stamped exit whose target block goes and is made again: its cell
 /// takes the new block's entry and stops being live, so the old stamped
 /// tail's transfers would all miss to the cell probe. Its samples give it

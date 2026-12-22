@@ -3,6 +3,7 @@
 
 use super::*;
 use std::{
+    collections::BTreeMap,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU32, AtomicUsize},
@@ -602,6 +603,162 @@ fn slots_wait_in_limbo_and_never_block() {
     assert_eq!(again, [Some(0), Some(1)]);
     grace.leave(1);
     grace.leave(0);
+}
+
+/// Every stamped cell but cell 0, which none holds.
+const STAMPED: usize = chain::STAMPED_CELLS - 1;
+
+/// The stamped cells of `cache`: held, released, waiting for a grace and
+/// free.
+fn stamped_cells(cache: &Cache) -> [usize; 4] {
+    let [held, released, free] = cache.targets.stamped_census();
+    let waiting = cache.stamped_limbo.iter().map(|(_, cells)| cells.len());
+    [held, released, waiting.sum(), free]
+}
+
+/// Exits take, relink and lose stamped cells, one site or a bounded step of
+/// a range at a time, while PEs enter, pass and leave their sections: no
+/// exit gets a cell that a PE inside at its release may still stamp, every
+/// cell is held, released, waiting or free throughout, and all are free in
+/// the end. The board starts with every one held, as a busy guest's is.
+#[test]
+fn stamped_cells_wait_for_their_grace_and_none_is_lost() {
+    const PES: usize = 4;
+    let mut seed = 0x9e37_79b9_7f4a_7c15;
+    let mut cache = Cache::new(LookupTable::with_entries(chain::MIN_LOOKUP_ENTRIES));
+    let grace = Grace::new(PES);
+    let mut inside = [false; PES];
+    // How often each PE left a section, or passed a point of one.
+    let mut left = [0u64; PES];
+    let mut held: BTreeMap<u64, u32> = BTreeMap::new();
+    // The PEs inside at each released cell's release, and their counts.
+    let mut watched: BTreeMap<u32, Vec<(usize, u64)>> = BTreeMap::new();
+    let pc = |site: u64| 0x1_0000_0000 + 4 * site;
+    cache.targets.stamped_cells();
+    for site in 0..STAMPED as u64 {
+        cache.targets.link_hot_cell(site, pc(site), None).unwrap();
+        held.insert(site, cache.targets.site_cell_number(site).unwrap());
+    }
+    assert_eq!(stamped_cells(&cache), [STAMPED, 0, 0, 0]);
+    let (mut full, mut reused) = (0, 0);
+    for _ in 0..60_000 {
+        let watch = |left: &[u64; PES], inside: &[bool; PES]| -> Vec<(usize, u64)> {
+            (0..PES)
+                .filter(|&pe| inside[pe])
+                .map(|pe| (pe, left[pe]))
+                .collect()
+        };
+        let site = next(&mut seed) % (STAMPED as u64 + 5_000);
+        match next(&mut seed) % 64 {
+            0 => {
+                let pe = next(&mut seed) as usize % PES;
+                match (inside[pe], next(&mut seed) % 2) {
+                    (false, _) => {
+                        grace.enter(pe);
+                        inside[pe] = true;
+                    }
+                    (true, 0) => {
+                        grace.pass(pe);
+                        left[pe] += 1;
+                    }
+                    (true, _) => {
+                        grace.leave(pe);
+                        left[pe] += 1;
+                        inside[pe] = false;
+                    }
+                }
+            }
+            1 => {
+                let most = next(&mut seed) as usize % 16;
+                let gone: Vec<u64> = held.range(site..).take(most).map(|(&at, _)| at).collect();
+                // The step may end at a cell past the stamped ones first.
+                cache.targets.release_some_cells(site..=u64::MAX >> 1, most);
+                for at in gone {
+                    if cache.targets.site_cell_number(at).is_none() {
+                        let cell = held.remove(&at).unwrap();
+                        watched.insert(cell, watch(&left, &inside));
+                    }
+                }
+            }
+            2 => {
+                // An exit linked again, not hot: its stamped cell goes.
+                cache.targets.link_cell(site, pc(site), None);
+                if let Some(cell) = held.remove(&site) {
+                    watched.insert(cell, watch(&left, &inside));
+                }
+            }
+            _ => {
+                if !cache.targets.has_free_stamped() {
+                    cache.free_stamped_passed(&grace, None);
+                }
+                let before = cache.targets.site_cell_number(site);
+                if cache.targets.link_hot_cell(site, pc(site), None).is_none() {
+                    // None free: the exit keeps the cell it has.
+                    assert_eq!(cache.targets.site_cell_number(site), before);
+                    full += 1;
+                } else {
+                    let cell = cache.targets.site_cell_number(site).unwrap();
+                    if let Some(pes) = watched.remove(&cell) {
+                        reused += 1;
+                        for (pe, count) in pes {
+                            assert_ne!(left[pe], count, "PE {pe} may still stamp cell {cell}");
+                        }
+                    }
+                    if let Some(old) = held.insert(site, cell) {
+                        watched.insert(old, watch(&left, &inside));
+                    }
+                }
+            }
+        }
+        let cells = stamped_cells(&cache);
+        assert_eq!(cells.iter().sum::<usize>(), STAMPED, "{cells:?}");
+        assert_eq!(cells[0], held.len());
+    }
+    assert!(
+        full > 1_000 && reused > 1_000,
+        "{full} full, {reused} reused"
+    );
+    for (pe, inside) in inside.into_iter().enumerate() {
+        if inside {
+            grace.leave(pe);
+        }
+    }
+    cache.targets.release_cells(0..=u64::MAX);
+    cache.free_stamped_passed(&grace, None);
+    assert_eq!(stamped_cells(&cache), [0, 0, 0, STAMPED]);
+}
+
+/// A PE that stays in its section holds back only the cells released while
+/// it was there, and looking for free ones returns at once.
+#[test]
+fn stamped_cells_wait_in_limbo_and_never_block() {
+    let mut cache = Cache::new(LookupTable::with_entries(chain::MIN_LOOKUP_ENTRIES));
+    let grace = Grace::new(2);
+    cache.targets.stamped_cells();
+    for site in 0..STAMPED as u64 {
+        cache.targets.link_hot_cell(site, 0x4000, None).unwrap();
+    }
+    // Every PE outside: free at the next look.
+    cache.targets.release_cells(0..=0);
+    cache.free_stamped_passed(&grace, None);
+    assert_eq!(stamped_cells(&cache), [STAMPED - 1, 0, 0, 1]);
+    cache.targets.link_hot_cell(0, 0x4000, None).unwrap();
+    grace.enter(0);
+    grace.enter(1);
+    cache.targets.release_cells(1..=10);
+    for _ in 0..3 {
+        cache.free_stamped_passed(&grace, Some(0));
+        assert_eq!(stamped_cells(&cache), [STAMPED - 10, 0, 10, 0]);
+        assert_eq!(cache.targets.link_hot_cell(1 << 40, 0x4000, None), None);
+    }
+    cache.targets.release_cells(11..=12);
+    grace.pass(1);
+    // The first batch's grace passed; the second's begins now.
+    cache.free_stamped_passed(&grace, Some(0));
+    assert_eq!(stamped_cells(&cache), [STAMPED - 12, 0, 2, 10]);
+    grace.leave(1);
+    cache.free_stamped_passed(&grace, Some(0));
+    assert_eq!(stamped_cells(&cache), [STAMPED - 12, 0, 0, 12]);
 }
 
 /// PEs take slots, write their records, publish them and later release

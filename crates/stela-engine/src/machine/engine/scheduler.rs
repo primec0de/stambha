@@ -1467,7 +1467,9 @@ impl<H: Host, D: Devices> Machine<H, D> {
     /// translation of the target to name the cell's key. A cell that holds
     /// no entry yet waits for later samples; an exit whose block takes no
     /// transfer of its BTYPE keeps its cell tail, as does every hot exit
-    /// while every stamped cell is held.
+    /// while no stamped cell is free: each is held by an exit, or was
+    /// released and waits for its grace
+    /// ([`board::Cache::free_stamped_passed`]). Its later samples try again.
     ///
     /// A stamped cell whose entry changed since its tail was made (its
     /// block went, and the cell took the entry of the block made again)
@@ -1507,6 +1509,10 @@ impl<H: Host, D: Devices> Machine<H, D> {
             if stamped {
                 self.relink_stamped(&mut cache, cell, link, held);
                 continue;
+            }
+            if !cache.targets.has_free_stamped() {
+                let (grace, skip) = self.grace();
+                cache.free_stamped_passed(grace, skip);
             }
             if !cache.targets.has_free_stamped() {
                 self.statistics.promotions_full += 1;

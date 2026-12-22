@@ -1401,6 +1401,10 @@ pub struct LookupTable {
     free_cells: Vec<u32>,
     /// Stamped cells no exit holds, for hot exits ([`Self::link_hot_cell`]).
     free_stamped: Vec<u32>,
+    /// Stamped cells whose exits went or took another cell, which another
+    /// core's stamping probe may still be about to stamp: no exit takes one
+    /// before the caller frees it ([`Self::take_released_stamped`]).
+    released_stamped: Vec<u32>,
     /// The first cell of each chunk past the stamped ones by its address,
     /// which a cell probe's sample names ([`Self::sampled_link`]).
     chunks: BTreeMap<u64, u32>,
@@ -1492,6 +1496,7 @@ impl LookupTable {
             cells: Vec::new(),
             free_cells: Vec::new(),
             free_stamped: Vec::new(),
+            released_stamped: Vec::new(),
             chunks: BTreeMap::new(),
             cell_pcs: BTreeSet::new(),
             cell_frames: BTreeSet::new(),
@@ -1564,7 +1569,10 @@ impl LookupTable {
             + self.cells.iter().map(|cells| cells.len).sum::<usize>() * size_of::<LookupEntry>()
             + self.stamp_store.len()
                 * (64 + JUMP_CACHE_BYTES + STAMP_COUNTS_BYTES + STAMP_TABLE_BYTES)
-            + (self.free_cells.capacity() + self.free_stamped.capacity()) * size_of::<u32>()
+            + (self.free_cells.capacity()
+                + self.free_stamped.capacity()
+                + self.released_stamped.capacity())
+                * size_of::<u32>()
             + self.cell_links.capacity() * size_of::<CellNote>()
             + self.chunks.len() * 2 * size_of::<(u64, u32)>()
             + self.cell_counts.len() * size_of::<u32>()
@@ -1759,8 +1767,8 @@ impl LookupTable {
     }
 
     /// [`Self::link_cell`] with a stamped cell, which a [`stamped_tail`] can
-    /// name, for an exit whose cell probe transfers are many: `None` while
-    /// every stamped cell is held.
+    /// name, for an exit whose cell probe transfers are many: `None`, with
+    /// the exit's cell as it was, while no stamped cell is free.
     pub fn link_hot_cell(
         &mut self,
         site: u64,
@@ -1779,6 +1787,34 @@ impl LookupTable {
     /// Whether a stamped cell is free for [`Self::link_hot_cell`].
     pub fn has_free_stamped(&self) -> bool {
         self.cells.is_empty() || !self.free_stamped.is_empty()
+    }
+
+    /// The stamped cells released since the last call, by whichever path.
+    /// A core that read one's entry in the stamping cell probe may stamp it
+    /// later: linked to another exit meanwhile, the cell is live again, and
+    /// the stamp would vouch for a target that core never translated. So
+    /// the caller frees them ([`Self::free_stamped`]) only once no core is
+    /// in code that names them.
+    pub fn take_released_stamped(&mut self) -> Vec<u32> {
+        core::mem::take(&mut self.released_stamped)
+    }
+
+    /// Give `cells`, which [`Self::take_released_stamped`] returned, to hot
+    /// exits again: no core is in code that names them.
+    pub fn free_stamped(&mut self, cells: Vec<u32>) {
+        debug_assert!(cells.iter().all(|&cell| (cell as usize) < STAMPED_CELLS));
+        self.free_stamped.extend(cells);
+    }
+
+    /// The stamped cells exits hold, those released and not taken yet, and
+    /// those free: with those a caller took and has not freed, every one
+    /// but cell 0.
+    pub fn stamped_census(&self) -> [usize; 3] {
+        [
+            self.cell_sites.len() - self.cells_past,
+            self.released_stamped.len(),
+            self.free_stamped.len(),
+        ]
     }
 
     fn link_numbered(
@@ -1821,7 +1857,9 @@ impl LookupTable {
     }
 
     /// Release the cells of the exits at host addresses in `sites`, whose code
-    /// went: no exit enters through them again.
+    /// went: no exit enters through them again. Stamped cells wait to be
+    /// freed ([`Self::take_released_stamped`]); any other is an exit's again
+    /// at once, as a cell probe takes only the entry it finds in the cell.
     /// One at a time, without a list: [`Self::link_cell`] releases its
     /// site's at every exit it links.
     pub fn release_cells(&mut self, sites: core::ops::RangeInclusive<u64>) {
@@ -1862,7 +1900,7 @@ impl LookupTable {
                 LookupEntry::default(),
             );
             match (cell as usize) < STAMPED_CELLS {
-                true => self.free_stamped.push(cell),
+                true => self.released_stamped.push(cell),
                 false => self.free_cells.push(cell),
             }
             match site.checked_add(1) {
@@ -5985,12 +6023,24 @@ mod tests {
         // Forgetting the frame empties every cell of it.
         table.forget_frames(5..=5, |_| true);
         assert_eq!(census(&table), (STAMPED_CELLS + 1, 2, STAMPED_CELLS + 1));
-        // Releases go from the counts, and free their stamped cells.
+        // Releases go from the counts, and their stamped cells are free
+        // once the caller says so.
         table.release_cells(1..=3);
         assert_eq!(census(&table), (STAMPED_CELLS - 2, 0, STAMPED_CELLS - 2));
-        assert!(table.has_free_stamped());
+        assert_eq!(table.stamped_census(), [STAMPED_CELLS - 2, 1, 0]);
+        assert!(!table.has_free_stamped());
+        assert_eq!(table.link_hot_cell(1 << 40, PC, Some(entry)), None);
+        let released = table.take_released_stamped();
+        assert_eq!(released.len(), 1);
+        assert!(!table.has_free_stamped() && table.take_released_stamped().is_empty());
+        table.free_stamped(released);
+        assert!(table.link_hot_cell(1 << 40, PC, Some(entry)).is_some());
+        // A hot exit linked again, hot or not, releases its stamped cell.
+        table.link_cell(1 << 40, PC, Some(entry));
+        assert_eq!(table.stamped_census(), [STAMPED_CELLS - 2, 1, 0]);
         table.release_cells(0..=u64::MAX);
         assert_eq!(census(&table), (0, 0, 0));
+        assert_eq!(table.stamped_census(), [0, STAMPED_CELLS - 1, 0]);
     }
 
     /// A cell probe's sample, the cell's address, names the exit holding

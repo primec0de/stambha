@@ -11,6 +11,9 @@
 //!   go one ahead of its reuse.
 //! - [`Slots`]: block slot numbers, reused through a limbo list once their
 //!   grace passed; until then new numbers are given instead.
+//! - The stamped cells of the block table, held back the same way
+//!   ([`Cache::free_stamped_passed`]); until then hot exits keep their cell
+//!   tails.
 //! - [`Records`]: a record per slot that every PE reads without a lock.
 //!
 //! - [`Board`]: what `parallel::Hub` keeps of these for its PEs.
@@ -396,6 +399,9 @@ pub(super) struct Cache {
     /// the table it replaced is held: it goes once that grace passed
     /// ([`super::compilation::grow_table`]).
     pub(super) table_retired: Option<Snapshot>,
+    /// Stamped cells released before each snapshot, oldest first: free
+    /// again once it passed ([`Self::free_stamped_passed`]).
+    pub(super) stamped_limbo: VecDeque<(Snapshot, Vec<u32>)>,
 }
 
 /// What a shard of a board's pages ([`super::block_index::shard_of`])
@@ -774,6 +780,34 @@ impl Cache {
             targets_inserted: 0,
             targets_raced: 0,
             table_retired: None,
+            stamped_limbo: VecDeque::new(),
+        }
+    }
+
+    /// Free the stamped cells no PE can stamp for an exit they left, and
+    /// hold those released since the last call until `grace` passes: a PE
+    /// in a stamping cell probe may have read a cell's entry before its
+    /// release, and would stamp it for whatever exit took it next. `skip`
+    /// is as for [`Grace::passed`]. It only looks, and never waits, as its
+    /// caller holds the lock.
+    ///
+    /// The snapshot comes here rather than at each release, so that one
+    /// serves them all and none comes too early: an exit linked again
+    /// jumps to its old tail until its patch point changes, later in the
+    /// same hold of the lock, and a retired part's exits are cut and their
+    /// blocks retired before their cells go.
+    pub(super) fn free_stamped_passed(&mut self, grace: &Grace, skip: Option<usize>) {
+        let released = self.targets.take_released_stamped();
+        if !released.is_empty() {
+            self.stamped_limbo.push_back((grace.snapshot(), released));
+        }
+        while self
+            .stamped_limbo
+            .front()
+            .is_some_and(|(snapshot, _)| grace.passed(snapshot, skip))
+        {
+            let (_, cells) = self.stamped_limbo.pop_front().expect("a front batch");
+            self.targets.free_stamped(cells);
         }
     }
 }
@@ -973,7 +1007,9 @@ impl Code {
         }
     }
 
-    /// Forget every block: for a board no other machine holds.
+    /// Forget every block: for a board no other machine holds. Its stamped
+    /// cells wait for a grace like any released ones, that of a machine
+    /// alone, which has no PE and has passed at the next look.
     pub(super) fn clear(&mut self, free: bool) {
         self.blocks.clear(free);
         *self

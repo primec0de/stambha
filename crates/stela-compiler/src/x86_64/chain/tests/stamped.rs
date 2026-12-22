@@ -612,6 +612,134 @@ fn a_cell_changed_on_another_core_ends_its_stamps_there() {
     });
 }
 
+/// What [`stall`]'s call runs: the other PE's work.
+struct Meanwhile<'a>(&'a mut dyn FnMut());
+extern "sysv64" fn meanwhile(work: *mut Meanwhile<'_>) {
+    // SAFETY: `stall`'s caller keeps `work` while the region runs.
+    (unsafe { &mut *work }.0)();
+}
+
+/// Have the stamping cell probe in `region` call `work` once it reaches the
+/// `nth` `instruction` in it, between two instructions, as if this PE
+/// stalled there while another ran `work`. The instruction moves to the
+/// call's code, so it names nothing relative to its place.
+fn stall(region: &Pages, instruction: [u8; 7], nth: usize, work: &mut Meanwhile<'_>) {
+    const CALL: usize = PAGE + PAGE / 2;
+    // The stamping cell probe ends the dispatcher.
+    let dispatcher = lookup_dispatcher(0).unwrap();
+    let probe = &dispatcher[STAMPING_PROBE_ENTRY..];
+    let at = probe
+        .windows(instruction.len())
+        .enumerate()
+        .filter(|(_, bytes)| *bytes == instruction)
+        .map(|(at, _)| PROBES + STAMPING_PROBE_ENTRY + at)
+        .nth(nth)
+        .expect("the instruction in the probe");
+    let jump = |from: usize, to: usize| {
+        let mut jump = [0xe9, 0, 0, 0, 0];
+        jump[1..].copy_from_slice(&(to as i32 - from as i32 - 5).to_le_bytes());
+        jump
+    };
+    // push rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11, rbp; mov rbp, rsp;
+    // and rsp, -16; mov rdi, work; mov rax, meanwhile; call rax;
+    // mov rsp, rbp; pops.
+    let mut code = vec![
+        0x50, 0x51, 0x52, 0x56, 0x57, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53, 0x55,
+    ];
+    code.extend([0x48, 0x89, 0xe5, 0x48, 0x83, 0xe4, 0xf0, 0x48, 0xbf]);
+    code.extend((work as *mut Meanwhile<'_> as u64).to_le_bytes());
+    code.extend([0x48, 0xb8]);
+    code.extend((meanwhile as *const () as u64).to_le_bytes());
+    code.extend([0xff, 0xd0, 0x48, 0x89, 0xec, 0x5d]);
+    code.extend([
+        0x41, 0x5b, 0x41, 0x5a, 0x41, 0x59, 0x41, 0x58, 0x5f, 0x5e, 0x5a, 0x59, 0x58,
+    ]);
+    code.extend(instruction);
+    code.extend(jump(CALL + code.len(), at + instruction.len()));
+    put(region, CALL, &code);
+    put(region, at, &jump(at, CALL));
+}
+
+/// A PE stalled in the stamping cell probe, past its check of the cell,
+/// while another releases the cell and links another exit, stamps no cell
+/// that exit's tail names: this PE never translated its target, so the
+/// transfer there leaves to the engine. A released cell that another exit
+/// took at once would hold the first target's stamp, by which the tail
+/// entered its block unchecked.
+#[test]
+fn a_cell_released_under_a_stalled_probe_vouches_for_no_other_exit() {
+    let (old, new) = (0x1_8000_0040_u64, 0x1_8000_3040_u64);
+    // The end of the probe's check of the cell, `test r11d, META_BUSY`, and
+    // its two reads of the `live` word, `cmp dword [rdx + CELL_LIVE], 0`.
+    let [busy, word] = [META_BUSY, CELL_LIVE as u32].map(u32::to_le_bytes);
+    let checked = [0x41, 0xf7, 0xc3, busy[0], busy[1], busy[2], busy[3]];
+    let live = [0x83, 0xba, word[0], word[1], word[2], word[3], 0];
+    for (instruction, nth) in [(checked, 0), (live, 0), (live, 1)] {
+        let blocks = blocks();
+        let region = region();
+        let mut table = LookupTable::with_entries(MIN_LOOKUP_ENTRIES);
+        let mut itlb = LookupTable::itlb();
+        let cells = table.stamped_cells();
+        let stamps = table.new_stamps();
+        let context = CONTEXTS[0];
+        // This PE translates the first exit's target alone.
+        itlb.insert(
+            itlb.page_slot(old, context),
+            LookupEntry::page(old & !0xfff, context, KEYS[0]),
+        );
+        let first = entry_of(&blocks, 1, old, KEYS[0]);
+        let second = entry_of(&blocks, 2, new, KEYS[1]);
+        table.insert(table.slot(old, KEYS[0]), first);
+        table.insert(table.slot(new, KEYS[1]), second);
+        table.link_hot_cell(0x1000, old, Some(first)).unwrap();
+        tail(&region, &table, 0x1000, old, Some(first), 2);
+        let mut control = Controlled {
+            control: ChainControl {
+                contexts: [context, CONTEXTS[1]],
+                table: table.address(),
+                itlb: itlb.address(),
+                masks: [table.mask(), itlb.mask()],
+                salts: [context, CONTEXTS[1]].map(|context| itlb.salt(context)),
+                stamps,
+                cells,
+                ..ChainControl::default()
+            },
+            account: Account::new(MAX_BUDGET),
+        };
+        let mut calls = 0;
+        let mut relink = || {
+            calls += 1;
+            table.release_cells(0x1000..=0x1000);
+            table.link_hot_cell(0x2000, new, Some(second)).unwrap();
+        };
+        let mut work = Meanwhile(&mut relink);
+        stall(&region, instruction, nth, &mut work);
+        assert_eq!(run(&region, &mut control, old), (0x7701, 99));
+        assert_eq!(calls, 1, "the probe stalled");
+        // The new exit's transfer, with its own word and nothing spent.
+        put(
+            &region,
+            PROBES,
+            &lookup_dispatcher(0).expect("the probes, whole again"),
+        );
+        tail(&region, &table, 0x2000, new, Some(second), 3);
+        control.account = Account::new(MAX_BUDGET);
+        let word = ExitWord::from(ExitKind::Direct).encoded() | 3 << ExitWord::RAN_SHIFT;
+        assert_eq!(
+            run(&region, &mut control, new),
+            (new, u64::from(word)),
+            "entered a block this PE never translated, stalled at {nth} of {instruction:x?}"
+        );
+        assert_eq!(control.account, Account::new(MAX_BUDGET));
+        // Once this PE translates it, the transfer enters its block.
+        itlb.insert(
+            itlb.page_slot(new, context),
+            LookupEntry::page(new & !0xfff, context, KEYS[1]),
+        );
+        assert_eq!(run(&region, &mut control, new), (0x7702, 99));
+    }
+}
+
 /// Every stamped cell's tail fits, whatever its number's displacement, the
 /// instructions it ran and how far its block is.
 #[test]
