@@ -8,6 +8,7 @@ mod minimum;
 mod ownership;
 mod polled;
 mod reset;
+mod silence;
 
 // A complete vendor-page HID collection: ID17, two eight-bit input fields.
 const REPORT_DESCRIPTOR: [u8; 23] = [
@@ -50,6 +51,8 @@ struct Hardware {
     fail_mask: bool,
     fail_next: bool,
     address_nack_next: bool,
+    /// The device acknowledges no transfer.
+    silent: bool,
     truncate_get: Option<u16>,
     wrong_id: bool,
     writes: Vec<Vec<u8>>,
@@ -108,6 +111,7 @@ impl Hardware {
             fail_mask: false,
             fail_next: false,
             address_nack_next: false,
+            silent: false,
             truncate_get: None,
             wrong_id: false,
             writes: Vec::new(),
@@ -221,7 +225,7 @@ impl Bus for Model {
         assert_eq!(address, Address::SevenBit(0x2c));
         let mut h = self.0.borrow_mut();
         assert!(h.masked, "I2C before actual IRQ route masking");
-        if core::mem::take(&mut h.address_nack_next) {
+        if h.silent || core::mem::take(&mut h.address_nack_next) {
             return Err(bus_error(i2c::AbortKind::AddressNack));
         }
         if core::mem::take(&mut h.fail_next) {

@@ -2143,12 +2143,57 @@ fn text(pointer: *const c_char) -> &'static str {
 pub(in crate::engine) static LIBC_HEAP: stela_boot_core::heap::tally::Tally =
     stela_boot_core::heap::tally::Tally::new();
 
+/// The compiles that waited for memory ([`starved`]), for the boot log.
+static STARVED: AtomicU64 = AtomicU64::new(0);
+
+/// `ask` for `bytes` of the heap, and in a compile's slice ask again while
+/// it finds none, giving the processor back between: other compiles end and
+/// the engine gives memory back meanwhile
+/// (`deferred::memory_wait_millis`). LLVM stops the PC on a null pointer
+/// and Mesa faults on it, so waiting costs nothing it had. Outside a job,
+/// or where the slice cannot end, the first answer stands.
+fn starved(bytes: usize, mut ask: impl FnMut() -> *mut u8) -> *mut u8 {
+    let pointer = ask();
+    if !pointer.is_null() || !super::slice::can_end() {
+        return pointer;
+    }
+    let millis = installed().map_or(0, |gpu| gpu.tsc_hz / 1000);
+    let began = host::rdtsc();
+    let said = STARVED.fetch_add(1, Ordering::Relaxed) + 1;
+    let total = crate::ALLOCATOR.total();
+    loop {
+        let waited = host::rdtsc().saturating_sub(began) / millis.max(1);
+        let others = super::slice::others_wait();
+        let pointer = ask();
+        let over =
+            waited >= stela_drivers::gpu::metal::deferred::memory_wait_millis(bytes, total, others);
+        if pointer.is_null() && !over && super::slice::wait_point() {
+            continue;
+        }
+        if said.is_power_of_two() {
+            super::slice::without_yields(|| {
+                output::arguments(format_args!(
+                    "GPU COMPILE {} for {bytes} bytes after {waited} ms: the heap had none \
+                     (compiles that waited: {said}, room={}M of {}M)\n",
+                    match pointer.is_null() {
+                        true => "found no memory",
+                        false => "was given memory",
+                    },
+                    crate::ALLOCATOR.room() >> 20,
+                    total >> 20,
+                ));
+            });
+        }
+        return pointer;
+    }
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn stela_libc_allocate(size: usize, alignment: usize) -> *mut u8 {
     match Layout::from_size_align(size, alignment) {
         Ok(layout) => {
             // SAFETY: the C library never asks for zero bytes: a block has a header.
-            let pointer = unsafe { alloc(layout) };
+            let pointer = starved(size, || unsafe { alloc(layout) });
             if !pointer.is_null() {
                 LIBC_HEAP.allocated(size);
             }
@@ -2179,14 +2224,14 @@ unsafe extern "C" fn stela_libc_reallocate(
     }
     // SAFETY: the C library gives back what it got with this size and
     // alignment, and the new size, checked above, is never zero: a block has
-    // a header.
-    let grown = unsafe {
+    // a header. One that did not grow is the caller's still, as it was.
+    let grown = starved(size, || unsafe {
         alloc::alloc::realloc(
             pointer,
             Layout::from_size_align_unchecked(old, alignment),
             size,
         )
-    };
+    });
     if !grown.is_null() {
         LIBC_HEAP.allocated(size);
         LIBC_HEAP.released(old);
@@ -2205,7 +2250,13 @@ unsafe extern "C" fn stela_libc_log(pointer: *const u8, size: usize) {
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn stela_libc_fatal(message: *const c_char) -> ! {
-    output::fatal(text(message))
+    // LLVM's stop and a Mesa assertion may follow from an allocation that
+    // failed: how much was asked, and what the heap had.
+    output::fatal(format_args!(
+        "{}{}",
+        text(message),
+        output::allocation_failure()
+    ))
 }
 
 /// The system's RAM, as Linux would tell a process (`_SC_PHYS_PAGES`,

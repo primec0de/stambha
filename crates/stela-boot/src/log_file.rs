@@ -78,7 +78,8 @@ pub fn open() -> Option<Guid> {
 
 /// What the boot's marker line says after its number: the version, and
 /// the firmware's clock as it reads it, a local time on most PCs (its zone
-/// in minutes where the firmware names one).
+/// in minutes where the firmware names one), and the build's name where
+/// `STELA_BUILD` gave it one: two betas of a version share the version.
 fn boot_note() -> String {
     let clock = match uefi::runtime::get_time() {
         Ok(time) => {
@@ -98,8 +99,9 @@ fn boot_note() -> String {
         }
         Err(error) => format!("unread ({:?})", error.status()),
     };
+    let build = stela_boot_core::boot_ident::build_note(option_env!("STELA_BUILD"));
     format!(
-        "version={} firmware_clock={clock}",
+        "version={} firmware_clock={clock}{build}",
         env!("CARGO_PKG_VERSION")
     )
 }

@@ -251,6 +251,22 @@ pub(crate) fn retain_arenas(bytes: u64) {
     SOURCE.retain_arenas(bytes as usize);
 }
 
+/// Has the Metal device work as on a PC short of memory where the plan of
+/// `free` bytes of RAM took the low-memory profile
+/// (`host_memory::low_memory`), before it opens.
+pub(crate) fn set_low_memory(free: u64) {
+    if !stela_boot_core::host_memory::low_memory(free) {
+        return;
+    }
+    #[cfg(feature = "nvk")]
+    stela_drivers::gpu::metal::device::share::set_low_memory(true);
+    crate::output::arguments(format_args!(
+        "GPU MEMORY low-memory profile: an Intel GPU's descriptor heap is an eighth of a larger \
+         PC's; an integrated GPU's resources past 4M have memory of their own and the others \
+         share 16M blocks, and its share is counted by what the driver really holds\n"
+    ));
+}
+
 /// The bytes of the integrated GPU's share of RAM the loader planned, zero
 /// for a GPU with memory of its own.
 pub(crate) fn gpu_share() -> u64 {

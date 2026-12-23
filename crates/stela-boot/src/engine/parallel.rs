@@ -393,6 +393,7 @@ impl Pe {
                 }
             }
             super::run::host_part("publish", pe, || hub.publish(pe, machine.counts()));
+            host::follow_performance();
             // Whether the boot processor's Linux step returns, and whether
             // the boot PE comes back to its run loop at all.
             super::run::host_part("watchdog", pe, || {

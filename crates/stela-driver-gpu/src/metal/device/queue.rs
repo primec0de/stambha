@@ -783,7 +783,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             let texture = color.target.texture;
             // An extended-range texture's planes clear through its half
             // floats (below).
-            if texture.descriptor.pixel_format.extended_planes().is_some() {
+            if texture.descriptor.pixel_format.extended_planes().is_some()
+                || self.has_extended_planes(texture.texture)
+            {
                 continue;
             }
             let Some(image) = self.second_plane(texture.texture)? else {
@@ -843,6 +845,34 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 actions,
                 &mut commands.planes,
             )?;
+            // A resolve into a one-plane extended-range surface fills its
+            // working image, all of which the pass's end encodes.
+            if let Some((_, resolve)) = attached.resolve
+                && self.has_extended_planes(resolve.texture)
+            {
+                let view = AttachmentView {
+                    texture: (),
+                    view_type: resolve.view_type,
+                    range: resolve.range,
+                };
+                let actions = super::resources::PlaneActions {
+                    loads: false,
+                    stores: true,
+                    settled: false,
+                    surface: None,
+                };
+                let planes = self.extended_pass_planes(
+                    resolve.texture,
+                    view,
+                    plan.extent,
+                    actions,
+                    &mut commands.planes,
+                )?;
+                plan.inputs.extended_planes[index] = planes.map(|planes| pass::ExtendedPlanes {
+                    resolved: true,
+                    ..planes
+                });
+            }
         }
         // Framebuffer reads access each color attachment's raw texels, of
         // the attachment or, where no view of it reads them or the backend
@@ -1028,6 +1058,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                     clear: attachment.clear,
                     store_action: attachment.store_action,
                     memoryless: attachment.memoryless,
+                    zeroed: attachment.zeroed,
                     averaged: attachment.averaged,
                     follows_depth: attachment.follows_depth,
                 })

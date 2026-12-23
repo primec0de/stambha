@@ -5116,3 +5116,34 @@ fn table_rebind_of_the_bound_value_keeps_the_upload() {
         .unwrap();
     assert!(!clean(&bindings), "a new encoder's table always uploads");
 }
+
+/// A pass that draws nothing leaves an attachment Metal did not load as
+/// it was, as an Apple GPU does (measured on an M4: a magenta texture stays
+/// magenta), rather than clear it to zero as a pass that draws does.
+#[test]
+fn a_pass_that_draws_nothing_leaves_what_it_did_not_load() {
+    let color = texture(PixelFormat::Rgba8Unorm);
+    let mut resolver = MockResolver::default();
+    let mut commands = CommandBuffer::new(FEATURES);
+    let mut plan = pass(&color, StoreAction::Store, false);
+    let attachment = plan.color[0].as_mut().unwrap();
+    attachment.zeroed = true;
+    attachment.load_op = AttachmentLoadOp::Clear;
+    commands
+        .begin_render(&mut resolver, plan, None, Vec::new())
+        .unwrap();
+    commands.end_encoding(&mut resolver).unwrap();
+    let recording = commit(commands, &mut resolver, (Semaphore(1), 5));
+    let rendering = recording.segments[0]
+        .commands
+        .iter()
+        .find_map(|command| match command {
+            Command::BeginRendering(rendering) => Some(rendering.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        rendering.color[0].unwrap().load_op,
+        AttachmentLoadOp::DontCare
+    );
+}

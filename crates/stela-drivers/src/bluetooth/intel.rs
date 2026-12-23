@@ -366,8 +366,17 @@ impl<'a, B: CommandIo> Engine<'a, B> {
     )]
     fn pump(&mut self) -> Result<()> {
         for event in self.hci.events()? {
-            if event[0] != 0xff {
+            // Linux's HCI core acts on events that are not the setup's own
+            // and never fails the setup for one: a controller its last owner
+            // left scanning still reports what it hears.
+            if matches!(
+                event[0],
+                command::COMMAND_COMPLETE | command::COMMAND_STATUS
+            ) {
                 self.events.push_back(event);
+                continue;
+            }
+            if event[0] != 0xff {
                 continue;
             }
             match event.get(2).copied() {
@@ -422,6 +431,10 @@ impl<'a, B: CommandIo> Engine<'a, B> {
             }
             self.pump()?;
             while let Some(event) = self.events.pop_front() {
+                // The answer to a command its last owner sent.
+                if command::answers_another(&event, opcode) {
+                    continue;
+                }
                 match command::response(&event, opcode).map_err(Error::Protocol)? {
                     Response::Credits(credits) => self.credits = credits,
                     Response::Complete { .. } | Response::Status { .. } if !sent => {
@@ -443,9 +456,7 @@ impl<'a, B: CommandIo> Engine<'a, B> {
                             return Err(Error::Controller { opcode, status });
                         }
                     }
-                    Response::Other => {
-                        return Err(Error::Protocol("unexpected/malformed command event"));
-                    }
+                    Response::Other => {}
                 }
             }
             if self.now() >= deadline {

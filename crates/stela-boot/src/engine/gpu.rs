@@ -1099,6 +1099,10 @@ impl Host {
 
     fn report(&self, line: core::fmt::Arguments<'_>) {
         use stela_boot_core::repeated_lines::Verdict;
+        // The integrated GPU's clock, for the heartbeat.
+        if INTEGRATED_I915_DRAWS.load(core::sync::atomic::Ordering::Relaxed) {
+            stela_boot_core::gpu_clock::note(line);
+        }
         // A report made while one is being counted is written as it is.
         let verdict = self
             .repeats

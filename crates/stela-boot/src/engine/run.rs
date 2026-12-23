@@ -1672,6 +1672,13 @@ pub(super) struct Heartbeat {
     pub(super) pe_counts: Vec<parallel::Counts>,
     /// The host package's energy counter at the last beat (`PES CLOCK`).
     pub(super) package_energy: stela_boot_core::host_clock::PackageEnergy,
+    /// The heartbeats in a row that found the package at its power limit
+    /// (`stela_boot_core::cpu_balance`), and the integrated GPU's clock as
+    /// the cores took the balanced request for it.
+    pub(super) held: stela_boot_core::cpu_balance::Watch,
+    pub(super) gpu_before_balance: Option<stela_boot_core::gpu_clock::Reading>,
+    /// This core's SMI count at the last beat, where it has one.
+    pub(super) smis: Option<u64>,
     /// `HOST CLOCK ALL BUSY` was written.
     pub(super) all_busy_written: bool,
     /// The shared count at the last beat, 0 before the first.
@@ -1770,6 +1777,9 @@ impl Heartbeat {
             retired: machine.retired_instructions(),
             pe_counts: parallel::counts(machine),
             package_energy: stela_boot_core::host_clock::PackageEnergy::new(),
+            held: Default::default(),
+            gpu_before_balance: None,
+            smis: host::pmu::smi_count(),
             all_busy_written: false,
             clock_count: 0,
             lock_waits: ([0; Call::ALL.len()], 0),
@@ -2198,6 +2208,39 @@ impl Heartbeat {
                 false
             }
         }
+    }
+
+    /// Have the cores take the balanced request once the beats found the
+    /// package at its power limit for long enough while the integrated GPU
+    /// draws (`stela_boot_core::cpu_balance`).
+    fn balance_when_held(
+        &mut self,
+        pe_clocks: &[stela_boot_core::host_clock::PeClock],
+        elapsed: u64,
+        tsc_hz: u64,
+        package_milliwatts: Option<u64>,
+        gpu: Option<stela_boot_core::gpu_clock::Reading>,
+    ) {
+        use stela_boot_core::cpu_balance::{Beat, WATCHING, held_line};
+        if !WATCHING.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(held_ms) = self.held.beat(Beat {
+            milliseconds: (u128::from(elapsed) * 1000 / u128::from(tsc_hz.max(1))) as u64,
+            held: stela_boot_core::host_clock::package_held(pe_clocks),
+            integrated_i915: super::gpu::INTEGRATED_I915_DRAWS.load(Ordering::Relaxed),
+        }) else {
+            return;
+        };
+        WATCHING.store(false, Ordering::Relaxed);
+        self.gpu_before_balance = gpu;
+        stela_boot_core::host_performance::balance_while_running();
+        // This processor now, the other PEs' where they next publish or wait.
+        host::follow_performance();
+        output::arguments(format_args!(
+            "{}",
+            held_line(held_ms, package_milliwatts, gpu)
+        ));
     }
 
     /// The guest instructions retired in the interval and, with each PE on
@@ -2845,20 +2888,34 @@ impl Heartbeat {
                     ));
                 }
             }
+            if let Some(count) = host::pmu::smi_count() {
+                let before = self.smis.replace(count);
+                if let Some(line) = before.and_then(|before| {
+                    stela_boot_core::smi::taken_line(
+                        stela_boot_core::smi::taken(before, count),
+                        (u128::from(elapsed) * 1000 / u128::from(tsc_hz.max(1))) as u64,
+                    )
+                }) {
+                    output::arguments(format_args!("{line}"));
+                }
+            }
             // This core's package: one RAPL counter read a beat.
             let package_milliwatts = host::pmu::package_energy().and_then(|(unit, counter)| {
                 self.package_energy
                     .sample(unit, counter, host::rdtsc(), tsc_hz)
             });
+            let gpu_clock = stela_boot_core::gpu_clock::last();
             output::arguments(format_args!(
-                "{}\n",
+                "{}{}\n",
                 stela_boot_core::host_clock::pes_clock(
                     tsc_hz,
                     elapsed,
                     &pe_clocks,
                     package_milliwatts
-                )
+                ),
+                stela_boot_core::gpu_clock::suffix(gpu_clock, self.gpu_before_balance)
             ));
+            self.balance_when_held(&pe_clocks, elapsed, tsc_hz, package_milliwatts, gpu_clock);
             output::arguments(format_args!("{fetches}\n"));
             let mut cache = None;
             if let Some(board) = machine.devices.hub().code_report() {

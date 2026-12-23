@@ -83,6 +83,29 @@ pub(super) unsafe fn in32(port: u16) -> u32 {
     value
 }
 
+/// The boot's line on what may raise an SMI on an Intel chipset, whose
+/// ACPI registers start at PM1a's event block.
+pub(super) fn report_smi_sources(power: Option<&stela_runtime::pc::power::HostPower>) {
+    use stela_boot_core::smi;
+    let Some(event) = power.and_then(|power| power.pm1[0]).map(|pm1| pm1.event) else {
+        return;
+    };
+    // The block is 128-byte aligned on every such chipset, and an SMI count
+    // register is what tells an Intel processor here.
+    if event == 0 || event & 0x7f != 0 || host::pmu::smi_count().is_none() {
+        return;
+    }
+    // SAFETY: the chipset's SMI_EN and SMI_STS, inside the ACPI block the
+    // FADT names; a read has no effect.
+    let (enable, status) = unsafe {
+        (
+            in32(event + smi::ENABLE_OFFSET),
+            in32(event + smi::STATUS_OFFSET),
+        )
+    };
+    output::arguments(format_args!("{}", smi::sources_line(enable, status)));
+}
+
 /// Spin until `done` or `milliseconds` pass.
 fn wait(tsc_hz: u64, milliseconds: u64, mut done: impl FnMut() -> bool) -> bool {
     let start = host::rdtsc();

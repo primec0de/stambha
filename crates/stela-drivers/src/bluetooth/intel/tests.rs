@@ -378,6 +378,21 @@ fn a_ddc_write_completion_with_trailing_controller_bytes_is_accepted() {
     let mut hci = transport(device, script);
     assert!(initialize(&mut hci, &catalog).is_ok());
 }
+/// A controller whose last owner left it scanning reports advertisements and
+/// answers that owner's commands while the setup reads its version.
+#[test]
+fn a_running_controller_s_own_events_do_not_end_the_setup() {
+    let (device, catalog, mut script) = fixture();
+    for step in &mut script.steps {
+        if let Some(at) = step.events.iter().position(|(_, event)| event[0] == 0x0e) {
+            let pipe = step.events[at].0;
+            step.events.insert(at, (pipe, vec![0x3e, 4, 2, 0, 0, 0]));
+            step.events.insert(at, (pipe, complete(0x200c, &[0])));
+        }
+    }
+    let mut hci = transport(device, script);
+    initialize(&mut hci, &catalog).unwrap();
+}
 #[test]
 fn command_vendor_reset_identity_and_address_failures_never_report_ready() {
     for case in 0..16 {

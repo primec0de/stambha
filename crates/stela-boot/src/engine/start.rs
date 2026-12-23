@@ -327,6 +327,7 @@ fn start(handoff: u64) -> Started {
         handoff.heap.bytes,
     );
     crate::native_memory::retain_arenas(handoff.gpu_arena_keep);
+    crate::native_memory::set_low_memory(handoff.host_ram.free);
     // SAFETY: original private reservation held in the shared physmap, before
     // any remapper or AP has started.
     if let Err(error) = unsafe { crate::native_memory::initialize_amd_tables(handoff.amd_tables) } {
@@ -944,15 +945,19 @@ fn ask_balanced() {
 /// is chosen and before the other processors ask for their speed.
 fn balance_processors(options: &Options) {
     use core::sync::atomic::Ordering::Relaxed;
-    let decision = stela_boot_core::cpu_balance::decide(
-        options,
-        stela_boot_core::cpu_balance::Facts {
-            pm_profile: u8::try_from(PM_PROFILE.load(Relaxed)).ok(),
-            budget: Some(PACKAGE_BUDGET.load(Relaxed)).filter(|&budget| budget != 0),
-            integrated_i915: super::gpu::INTEGRATED_I915_DRAWS.load(Relaxed),
-        },
-    );
+    let facts = stela_boot_core::cpu_balance::Facts {
+        pm_profile: u8::try_from(PM_PROFILE.load(Relaxed)).ok(),
+        budget: Some(PACKAGE_BUDGET.load(Relaxed)).filter(|&budget| budget != 0),
+        integrated_i915: super::gpu::INTEGRATED_I915_DRAWS.load(Relaxed),
+    };
+    let decision = stela_boot_core::cpu_balance::decide(options, facts);
     output::arguments(format_args!("{}", decision.line()));
+    if stela_boot_core::host_performance::asks_by_hwp()
+        && stela_boot_core::cpu_balance::watches(options, facts)
+    {
+        stela_boot_core::cpu_balance::WATCHING.store(true, Relaxed);
+        output::arguments(format_args!("{}", stela_boot_core::cpu_balance::WATCH_LINE));
+    }
     if decision.on() && !stela_boot_core::host_performance::INTEL_BALANCED.load(Relaxed) {
         ask_balanced();
     }
@@ -3295,6 +3300,7 @@ fn start_platform(
         host_acpi.and_then(|acpi| acpi.processor_idle(crate::native_idle::capabilities())),
         options.io_cstates,
     );
+    super::power::report_smi_sources(handoff.power.as_ref());
     if let (Some(acpi), Some(mmio)) = (host_acpi, native_mmio) {
         takeover_part("PCI ports", &PCI_PORTS);
         super::pci_power::power_on_ports(acpi, mmio, handoff.tsc_hz);

@@ -1079,7 +1079,8 @@ pub struct System {
     pub cpu_balanced: bool,
     /// Hold Intel cores at their highest level (`--no-cpu-balanced`) where
     /// a low-power laptop drawing on its integrated GPU takes the balanced
-    /// request by default ([`crate::cpu_balance::decide`]); it wins over
+    /// request by default ([`crate::cpu_balance::decide`]), or while it runs
+    /// at its power limit ([`crate::cpu_balance::watches`]); it wins over
     /// `--cpu-balanced`.
     pub no_cpu_balanced: bool,
     /// Let the brightness keys drive the GPU's own Linux backlight

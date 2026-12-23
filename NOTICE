@@ -1,7 +1,11 @@
-Stela
-=====
+Stambha
+=======
 
-Stela's own code is licensed under the GNU General Public License, version 2
+Copyright (C) 2026 Garvit Surana and the Stambha contributors.
+Contains code from Stela (https://github.com/tylertms/Stela),
+Copyright (C) 2026 Tyler Smith and contributors, changed since November 2026.
+
+Stambha's own code is licensed under the GNU General Public License, version 2
 or (at your option) any later version (SPDX: GPL-2.0-or-later). The license
 text is in LICENSE. Files that say otherwise in their SPDX line or copyright
 header keep their own terms; every license named below has its text in

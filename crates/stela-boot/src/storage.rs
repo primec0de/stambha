@@ -807,6 +807,23 @@ fn drawn_by_other(
         })
 }
 
+/// The market names of the graphics cards of NVIDIA, AMD and Intel among
+/// `functions`.
+fn cards(functions: &[crate::pci_io::FunctionObservation]) -> Vec<alloc::string::String> {
+    use stela_drivers::gpu::{Vendor, names};
+    functions
+        .iter()
+        .map(|function| (function.identity(), function.header[8]))
+        .filter(|(identity, _)| identity.class[0] == 0x03)
+        .filter_map(
+            |(identity, revision)| match Vendor::from_pci(identity.vendor) {
+                Vendor::Other(_) => None,
+                vendor => Some(names::name(vendor, identity.device, revision)),
+            },
+        )
+        .collect()
+}
+
 /// The page Install macOS opens before its disk picker
 /// (`install_caution::Caution`), from a census of the firmware's PCI
 /// functions taken now, before the choice: [`discover`]'s comes only after
@@ -825,11 +842,12 @@ pub fn install_caution() -> Option<stela_boot_core::install_caution::Caution> {
     let functions = &census.functions;
     let other = drawn_by_other(functions).is_some();
     let notice = nvidia_notice(&census_pci(functions));
-    let caution = stela_boot_core::install_caution::Caution::new(notice, other);
+    let shown = cards(functions);
+    let caution = stela_boot_core::install_caution::Caution::new(notice, other, &shown);
     if caution.is_some() {
         output::arguments(format_args!(
-            "INSTALL CAUTION {notice:?}: no graphics card Stambha drives among {} PCI functions; \
-             Install macOS asks before its disk picker\n",
+            "INSTALL CAUTION {notice:?}: no graphics card Stambha drives among {} PCI functions \
+             (shown: {shown:?}); Install macOS asks before its disk picker\n",
             functions.len()
         ));
     }

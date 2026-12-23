@@ -14,6 +14,8 @@
 
 use alloc::{format, string::String, vec::Vec};
 
+pub mod kinds;
+
 /// Domains of Apple's services, matched as the name or a suffix after a dot.
 const APPLE_DOMAINS: [&[u8]; 10] = [
     b"apple.com",
