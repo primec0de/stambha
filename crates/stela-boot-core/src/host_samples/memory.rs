@@ -5,9 +5,9 @@
 //! in the caller's class.
 //!
 //! The image has no record of where a routine ends, but the linker starts
-//! each on 16 bytes and fills up to the next with INT3, so [`extent`] finds
-//! the end in the code. memcmp compares its last bytes in a function of its
-//! own that nothing else calls ([`tail_call`]), which counts as memcmp.
+//! each on 16 bytes and fills up to the next with INT3, as the image's own
+//! routines do (`crate::memory_routines`), so [`extent`] finds the end in
+//! the code.
 //!
 //! A routine's samples are those whose instruction pointer is in it: an
 //! overflow in its last instructions can be delivered in the caller, so the
@@ -20,12 +20,10 @@ use stela_engine::machine::engine::step_timing::EXIT_SLOTS;
 /// The routines, in the order of their counts.
 pub const NAMES: [&str; ROUTINES] = ["memcpy", "memmove", "memset", "memcmp"];
 pub const ROUTINES: usize = 4;
-pub const MEMCMP: usize = 3;
 /// The longest routine [`extent`] looks for the end of.
 pub const MAX_BYTES: usize = 512;
 
 const INT3: u8 = 0xcc;
-const CALL: u8 = 0xe8;
 
 /// The length of the function at the start of `code`, which starts on 16
 /// bytes: up to the first INT3 fill that runs to a 16-byte boundary. `None`
@@ -38,24 +36,10 @@ pub fn extent(code: &[u8]) -> Option<usize> {
     })
 }
 
-/// The entry of the function that `code` calls, as an offset from the start
-/// of `code`: the first direct call to a 16-byte boundary outside it.
-pub fn tail_call(code: &[u8]) -> Option<i64> {
-    code.windows(5).enumerate().find_map(|(at, bytes)| {
-        let &[CALL, a, b, c, d] = bytes else {
-            return None;
-        };
-        let target = at as i64 + 5 + i64::from(i32::from_le_bytes([a, b, c, d]));
-        let outside = target < 0 || target >= code.len() as i64;
-        (target % 16 == 0 && outside).then_some(target)
-    })
-}
-
-/// Where the routines are: each one's start and length, then the function
-/// memcmp compares its last bytes in. A length of 0 is a routine whose end
-/// was not found, which takes no samples.
+/// Where the routines are: each one's start and length. A length of 0 is a
+/// routine whose end was not found, which takes no samples.
 pub struct Routines {
-    pub spans: [(u64, u64); ROUTINES + 1],
+    pub spans: [(u64, u64); ROUTINES],
 }
 
 impl Routines {
@@ -64,7 +48,6 @@ impl Routines {
         self.spans
             .iter()
             .position(|&(start, bytes)| rip.wrapping_sub(start) < bytes)
-            .map(|span| span.min(MEMCMP))
     }
 }
 
