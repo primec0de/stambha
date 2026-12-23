@@ -852,6 +852,7 @@ fn the_bluetooth_capture_round_trips_and_is_off_by_default() {
 fn the_bluetooth_lend_round_trips_and_is_off_by_default() {
     assert!(!System::default().bluetooth_lend);
     assert!(!round_trip("--system --input --bluetooth-trace").bluetooth_lend);
+    assert_eq!(round_trip("--system --input").bluetooth_fallback_at, None);
     let line = format!("--system --storage {DISK} --input {BLUETOOTH_LEND} {BLUETOOTH_TRACE}");
     let options = round_trip(&line);
     assert!(options.bluetooth_lend && options.bluetooth_trace);

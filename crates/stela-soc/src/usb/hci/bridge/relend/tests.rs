@@ -473,3 +473,23 @@ fn the_new_session_scans_on_the_controller_again() {
     assert_eq!(bridge.fallen(), None);
     assert!(bridge.counters().le_scan.is_some());
 }
+
+/// `--bluetooth-fallback-at`: the fallback it forces, a command in flight or
+/// not, is a Timeout's, once, and the next eligible reset lends again.
+#[test]
+fn a_forced_fallback_is_a_timeouts_and_lends_again() {
+    let mut bridge = started();
+    assert!(events(bridge.force_fallback(SECOND).unwrap()).is_empty());
+    assert_eq!(bridge.fallen().unwrap().cause, Cause::Timeout);
+    assert_eq!(bridge.force_fallback(SECOND), None);
+    modeled(&mut bridge, 2 * SECOND);
+    lend(&mut bridge, SECOND + WAITS[0]);
+    // The guest gets the command in flight's answer from the shadow.
+    let mut bridge = started();
+    chip(bridge.command(&mask(), 0));
+    let answer = events(bridge.force_fallback(SECOND).unwrap());
+    assert_eq!(answer, [answered(MASK)]);
+    assert!(bridge.chip_event(&answered(MASK), SECOND).is_empty());
+    lend(&mut bridge, SECOND + WAITS[0]);
+    assert_eq!(bridge.force_fallback(20 * SECOND).map(events), Some(vec![]));
+}

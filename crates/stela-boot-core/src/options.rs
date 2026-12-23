@@ -150,6 +150,9 @@ pub const WIFI_PREFER: &str = "--wifi-prefer";
 pub const USB4_APPROVE: &str = "--usb4-approve";
 pub const BLUETOOTH_TRACE: &str = "--bluetooth-trace";
 pub const BLUETOOTH_LEND: &str = "--bluetooth-lend";
+/// A test's alone (`--bluetooth-fallback-at SECONDS`): see
+/// [`System::bluetooth_fallback_at`].
+pub const BLUETOOTH_FALLBACK_AT: &str = "--bluetooth-fallback-at";
 /// Presents the guest Apple's PCIe root complex with the BCM4387 Wi-Fi
 /// function on port 0, so macOS's own Wi-Fi drivers bind, whatever the
 /// guest network's adapter ([`Options::wifi_native`]). A boot whose guest
@@ -913,6 +916,11 @@ pub struct System {
     /// when the host's fails or stalls (`--bluetooth-lend`). Without it the
     /// guest gets the model alone.
     pub bluetooth_lend: bool,
+    /// Make the lent controller's bridge fall back to the model once, as if
+    /// a command had timed out, this many seconds after the PC started, the
+    /// time the log's lines show ([`BLUETOOTH_FALLBACK_AT`]): a test of
+    /// lending it again. Nothing is forced without it.
+    pub bluetooth_fallback_at: Option<u64>,
     /// Present the guest J473AP's PCIe root complex (`apcie,t8112`) with
     /// port 0 and the modeled BCM4387 Wi-Fi function behind it whatever the
     /// guest network's adapter (`--wifi-native`). Without it the chip is
@@ -1217,6 +1225,7 @@ impl Default for System {
             trackpad: None,
             bluetooth_trace: false,
             bluetooth_lend: false,
+            bluetooth_fallback_at: None,
             wifi_native: false,
             wifi_native_port: false,
             no_wifi_native: false,
@@ -1944,6 +1953,7 @@ impl fmt::Display for System {
         line.flag("--input", self.input)?;
         line.value(TRACKPAD, self.trackpad.map(GuestTrackpad::name))?;
         line.flag(BLUETOOTH_LEND, self.bluetooth_lend)?;
+        line.value(BLUETOOTH_FALLBACK_AT, self.bluetooth_fallback_at)?;
         line.flag(BLUETOOTH_TRACE, self.bluetooth_trace)?;
         line.flag(WIFI_NATIVE, self.wifi_native)?;
         line.flag(WIFI_NATIVE_PORT, self.wifi_native_port)?;

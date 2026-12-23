@@ -317,6 +317,12 @@ impl AppleDevices {
         }
     }
 
+    /// Makes the bridge to a lent host controller fall back for a test:
+    /// whether it did ([`crate::usb::hci::Hci::force_fallback`]).
+    pub fn bluetooth_force_fallback(&mut self) -> bool {
+        self.usb_bluetooth().is_some_and(|hci| hci.force_fallback())
+    }
+
     /// What the bridge to a lent host controller reports: why it fell back
     /// to the model, if it has, its counters, and whether the guest wrote a
     /// BD_ADDR the controller does not have; `None` unless one is lent.

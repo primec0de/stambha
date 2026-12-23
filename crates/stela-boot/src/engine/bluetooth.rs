@@ -171,6 +171,10 @@ pub struct HostBluetooth {
     relends: u64,
     /// The counter at the last service turn.
     now: u64,
+    /// `--bluetooth-fallback-at`: when to force a fallback, and, once
+    /// tried, when it was and whether it did, until that is logged.
+    force_at: Option<u64>,
+    forced: Option<(u64, bool)>,
     /// Whether the address was reported, and the restarts and power cycles
     /// reported.
     address_differs: bool,
@@ -358,6 +362,8 @@ impl HostBluetooth {
             said_at: 0,
             relends: 0,
             now: 0,
+            force_at: None,
+            forced: None,
             address_differs: false,
             restarts: 0,
             power_cycles: 0,
@@ -389,6 +395,8 @@ impl HostBluetooth {
             said_at: 0,
             relends: 0,
             now: 0,
+            force_at: None,
+            forced: None,
             address_differs: false,
             restarts: 0,
             power_cycles: 0,
@@ -441,6 +449,11 @@ impl HostBluetooth {
                 Self::modeled(root)
             }
         };
+        if let Some(at) = options.bluetooth_fallback_at {
+            guest.force_at = lend.then_some(at);
+            let line = stela_boot_core::guest_bluetooth::fallback_test_line(at, lend);
+            output::arguments(format_args!("{line}"));
+        }
         guest.capture = options.bluetooth_trace;
         if guest.capture {
             let line = stela_boot_core::guest_bluetooth::TRACE_LINE;
@@ -488,6 +501,11 @@ impl HostBluetooth {
     ) -> (Vec<Outbound>, usize, Option<(bool, UsbBluetoothCounters)>) {
         if self.lent || matches!(self.controller, Controller::Modeled) {
             self.unknown.extend(devices.bluetooth_unknown());
+        }
+        // The logs' own clock, so the option's seconds are their lines'.
+        let due = |at: &mut u64| crate::output::millis_since(0) / 1000 >= *at;
+        if let Some(at) = self.force_at.take_if(due) {
+            self.forced = Some((at, devices.bluetooth_force_fallback()));
         }
         if self.lent {
             self.lend = devices.bluetooth_lend();
@@ -571,6 +589,10 @@ impl HostBluetooth {
                  Reset and on again ({}), which is no restart: the controller stays lent\n",
                 lend.power_cycles,
             ));
+        }
+        if let Some((at, forced)) = self.forced.take() {
+            let line = stela_boot_core::guest_bluetooth::fallback_forced_line(at, forced);
+            output::arguments(format_args!("{line}"));
         }
         if let Some(fallback) = fallback {
             if lend.fallbacks != self.fallbacks {

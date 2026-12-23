@@ -202,6 +202,28 @@ pub fn fallen_line(cause: &dyn core::fmt::Display, fallen: &Fallen) -> String {
     )
 }
 
+/// The line that says what `--bluetooth-fallback-at` will do: a boot that
+/// lends no controller has nothing to fall back from.
+pub fn fallback_test_line(at: u64, lends: bool) -> String {
+    let what = if lends {
+        "the lent controller's bridge is made to fall back once at that time"
+    } else {
+        "ignored, as this boot lends no controller"
+    };
+    format!("BLUETOOTH LEND TEST --bluetooth-fallback-at {at}: {what}\n")
+}
+
+/// The line that says the forced fallback fired, or, where the bridge had
+/// fallen back by itself (`forced` unset), that it did not.
+pub fn fallback_forced_line(at: u64, forced: bool) -> String {
+    let what = if forced {
+        "FIRED: a Timeout fallback was forced now, the controller did not fail"
+    } else {
+        "not forced: the bridge had already fallen back by itself"
+    };
+    format!("BLUETOOTH LEND TEST --bluetooth-fallback-at {at} {what}\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -328,6 +350,14 @@ mod tests {
             "BLUETOOTH LEND connections open=1 opened=2 closed=1 ended_by_fallback=0 acl \
              to_chip=10 (packets=4) to_guest=7 dropped_in=0 dropped_out=0\n"
         );
+    }
+
+    #[test]
+    fn the_fallback_tests_lines_say_whether_it_fires() {
+        assert!(fallback_test_line(900, true).contains("-at 900: the lent controller's"));
+        assert!(fallback_test_line(900, false).contains("ignored"));
+        assert!(fallback_forced_line(900, true).contains("-at 900 FIRED"));
+        assert!(!fallback_forced_line(900, false).contains("FIRED"));
     }
 
     #[test]

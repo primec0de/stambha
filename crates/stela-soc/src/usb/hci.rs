@@ -632,6 +632,20 @@ impl Hci {
         state.steps(steps);
     }
 
+    /// Makes the bridge fall back as if a command had timed out, for a test
+    /// (`--bluetooth-fallback-at`): whether it did, not having already.
+    pub fn force_fallback(&mut self) -> bool {
+        let state = &mut self.state;
+        let now = state.now;
+        let steps = state
+            .bridge
+            .as_mut()
+            .and_then(|bridge| bridge.force_fallback(now));
+        let forced = steps.is_some();
+        state.steps(steps.unwrap_or_default());
+        forced
+    }
+
     /// The function's trace since it was last taken.
     pub fn take_trace(&mut self) -> Vec<Traced> {
         core::mem::take(&mut self.state.trace)

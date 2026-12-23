@@ -1151,6 +1151,15 @@ impl Bridge {
         true
     }
 
+    /// Falls back as if a command had timed out, for a test
+    /// (`--bluetooth-fallback-at`); `None` when it has fallen back already.
+    pub fn force_fallback(&mut self, now: u64) -> Option<Vec<Step>> {
+        self.clock = now;
+        self.fallen
+            .is_none()
+            .then(|| self.fall(Cause::Timeout, now))
+    }
+
     /// Falls back; the guest gets the shadow's answer to the command in
     /// flight, then the end of each procedure the controller was
     /// running (an inquiry completes, a name request or page times out),
