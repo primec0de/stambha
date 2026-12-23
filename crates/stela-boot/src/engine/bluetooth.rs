@@ -11,7 +11,10 @@
 //! behind that module instead (`stela_soc::usb::hci::bridge`): the module's
 //! shadow model answers every vendor command and the controller the
 //! standard ones listed, until the controller fails or stalls and the model
-//! answers everything (`BLUETOOTH LEND FELL BACK`). This reports the
+//! answers everything (`BLUETOOTH LEND FELL BACK`, repeated every
+//! `guest_bluetooth::FALLEN_SECONDS` and at the end). The controller is
+//! still polled then, and the bridge drops what it gives, so that a later
+//! HCI Reset of the guest can lend it again. This reports the
 //! model's unknown commands, each once, how many commands the guest sent,
 //! at each doubling, and the function's trace: each configuration and
 //! reset, and the first commands after each configuration with their
@@ -30,9 +33,12 @@
 //! processor can hold for longer than a PE's exit may take: while it is
 //! busy the guest's packets wait here and the controller's in the
 //! controller, for the next service turn.
-use super::{output, storage::RestoreRoot};
+use super::{host::COUNTER_HZ, output, storage::RestoreRoot};
 use alloc::{boxed::Box, format, string::String, vec::Vec};
-use stela_boot_core::options::System;
+use stela_boot_core::{
+    guest_bluetooth::{FALLEN_SECONDS, Fallen, fallen_line},
+    options::System,
+};
 use stela_drivers::{
     bluetooth::{bcm4377, intel_pcie},
     probe::native::{Bcm4377, IntelBluetooth, PcieController, PcieHci},
@@ -44,7 +50,7 @@ use stela_soc::{
         UsbBluetoothFallback, UsbBluetoothLendCounters, UsbBluetoothNote, UsbBluetoothTrace,
     },
     usb::hci::{
-        bridge::{HostController, Link, notes},
+        bridge::{HostController, Link, notes, relend},
         capture::LOG_PREFIX,
     },
 };
@@ -157,9 +163,16 @@ pub struct HostBluetooth {
     /// What its bridge reported last: the fallback, its counters, and
     /// whether the guest wrote another address than the controller's.
     lend: Option<(Option<UsbBluetoothFallback>, UsbBluetoothLendCounters, bool)>,
-    /// Whether the fallback and the address were reported, and the
-    /// restarts and power cycles reported.
-    fell_back: bool,
+    /// The fallbacks reported, when the last was and when it was last
+    /// repeated, and the times the controller was lent again.
+    fallbacks: u64,
+    fell_at: u64,
+    said_at: u64,
+    relends: u64,
+    /// The counter at the last service turn.
+    now: u64,
+    /// Whether the address was reported, and the restarts and power cycles
+    /// reported.
     address_differs: bool,
     restarts: u64,
     power_cycles: u64,
@@ -264,6 +277,8 @@ const SHUTDOWN_BUDGET_US: u64 = 500_000;
 /// (`service::Service::stop`).
 impl Drop for HostBluetooth {
     fn drop(&mut self) {
+        // The end of a boot's log outlives its middle.
+        self.still_fallen();
         let mut controller = core::mem::replace(&mut self.controller, Controller::Modeled);
         let (location, failed) = (core::mem::take(&mut self.location), self.failed);
         super::network::in_loader_root(self.root, || {
@@ -338,7 +353,11 @@ impl HostBluetooth {
             captured: Vec::new(),
             lent: false,
             lend: None,
-            fell_back: false,
+            fallbacks: 0,
+            fell_at: 0,
+            said_at: 0,
+            relends: 0,
+            now: 0,
             address_differs: false,
             restarts: 0,
             power_cycles: 0,
@@ -365,7 +384,11 @@ impl HostBluetooth {
             captured: Vec::new(),
             lent: false,
             lend: None,
-            fell_back: false,
+            fallbacks: 0,
+            fell_at: 0,
+            said_at: 0,
+            relends: 0,
+            now: 0,
             address_differs: false,
             restarts: 0,
             power_cycles: 0,
@@ -495,8 +518,27 @@ impl HostBluetooth {
         self.link.clear();
     }
 
-    /// Reports the guest's controller going up or down.
-    pub fn status(&mut self, status: Option<(bool, UsbBluetoothCounters)>) {
+    /// Says again why the lent controller is the model's, while it is.
+    fn still_fallen(&self) {
+        let Some((Some(fallback), lend, _)) = self.lend else {
+            return;
+        };
+        let fallen = Fallen {
+            seconds: self.now.wrapping_sub(self.fell_at) / COUNTER_HZ,
+            fallback: lend.fallbacks,
+            commands: lend.modeled,
+            resets: lend.modeled_resets,
+            attempts: lend.attempts,
+            most: relend::ATTEMPTS,
+            lent_again: lend.relends,
+        };
+        output::arguments(format_args!("{}", fallen_line(&fallback, &fallen)));
+    }
+
+    /// Reports the guest's controller going up or down, at the counter
+    /// `now`.
+    pub fn status(&mut self, status: Option<(bool, UsbBluetoothCounters)>, now: u64) {
+        self.now = now;
         // Bounded by the function: its first commands after each
         // configuration, and its resets.
         for entry in self.trace.drain(..) {
@@ -506,6 +548,11 @@ impl HostBluetooth {
             output::arguments(format_args!("{LOG_PREFIX}{packet}\n"));
         }
         let (fallback, lend, differs) = self.lend.unwrap_or_default();
+        // The bridge counts a lent again controller's restarts anew.
+        if lend.relends != self.relends {
+            self.relends = lend.relends;
+            self.restarts = 0;
+        }
         if lend.restarts > self.restarts {
             self.restarts = lend.restarts;
             output::arguments(format_args!(
@@ -525,9 +572,15 @@ impl HostBluetooth {
                 lend.power_cycles,
             ));
         }
-        if let Some(fallback) = fallback.filter(|_| !self.fell_back) {
-            self.fell_back = true;
-            output::arguments(format_args!("BLUETOOTH LEND FELL BACK {fallback}\n"));
+        if let Some(fallback) = fallback {
+            if lend.fallbacks != self.fallbacks {
+                self.fallbacks = lend.fallbacks;
+                (self.fell_at, self.said_at) = (now, now);
+                output::arguments(format_args!("BLUETOOTH LEND FELL BACK {fallback}\n"));
+            } else if now.wrapping_sub(self.said_at) >= FALLEN_SECONDS * COUNTER_HZ {
+                self.said_at = now;
+                self.still_fallen();
+            }
         }
         if self.lent {
             self.le.report(&lend);
@@ -575,20 +628,13 @@ impl HostBluetooth {
         }
     }
 
-    /// Whether the lent controller's bridge fell back to the model, after
-    /// which nothing goes to the controller and nothing is taken from it.
-    fn fallen(&self) -> bool {
-        self.lend.is_some_and(|(fallback, _, _)| fallback.is_some())
-    }
-
     pub fn transmit(&mut self, packets: Vec<Outbound>) {
         // The model answers inside the guest's function.
         if self.failed || matches!(self.controller, Controller::Modeled) {
             return;
         }
-        if self.fallen() {
-            self.link.clear();
-            return;
+        if let Some((_, lend, _)) = &self.lend {
+            self.link.returned(lend.returns);
         }
         self.link.queue(packets);
         // SAFETY: the loader root `storage::open` captured, which maps the
@@ -604,11 +650,7 @@ impl HostBluetooth {
     /// What the controller has for the guest, at most `room` packets; the
     /// rest waits in the link for a later turn.
     pub fn receive(&mut self, room: usize) -> Vec<Packet> {
-        if self.failed
-            || room == 0
-            || self.fallen()
-            || matches!(self.controller, Controller::Modeled)
-        {
+        if self.failed || room == 0 || matches!(self.controller, Controller::Modeled) {
             return Vec::new();
         }
         // SAFETY: as in `transmit`.

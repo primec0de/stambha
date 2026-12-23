@@ -601,7 +601,8 @@ impl Hci {
             .unwrap_or_default()
     }
 
-    /// Why the bridge fell back to the model, once it has.
+    /// Why the bridge fell back to the model, until the controller is lent
+    /// again.
     pub fn fallback(&self) -> Option<bridge::Fallback> {
         self.state.bridge.as_ref()?.fallen()
     }
@@ -648,11 +649,11 @@ impl Hci {
         self.state.capture.take()
     }
 
-    /// The next packet the guest sent for the host's controller; none once
-    /// the bridge fell back, which drops what was still queued.
+    /// The next packet the guest sent for the host's controller; none while
+    /// the bridge is fallen back, which drops what was still queued.
     pub fn take(&mut self) -> Option<Outbound> {
         let state = &mut self.state;
-        if state.bridge.as_ref().is_some_and(|b| b.fallen().is_some()) {
+        if state.bridge.as_ref().is_some_and(|b| !b.forwards()) {
             state.outbound.clear();
             return None;
         }

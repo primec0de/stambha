@@ -20,10 +20,10 @@
 //!   controller has not answered by then, fails, or answers with an error the
 //!   model would not give or of another kind or length than the model's, the
 //!   bridge falls back: the guest gets the shadow's answer to that command
-//!   and the shadow answers everything after it, for the rest of the boot.
-//!   Nothing goes to the host's controller again. So bluetoothd's bring-up,
-//!   and Setup's first screen, which waits for it, never wait on a stalled
-//!   controller. A fallback ends what the controller ran for the guest: an
+//!   and the shadow answers everything after it, until a later HCI Reset of
+//!   the guest lends the controller again ([`relend`]). So bluetoothd's
+//!   bring-up, and Setup's first screen, which waits for it, never wait on
+//!   a stalled controller. A fallback ends what the controller ran for the guest: an
 //!   inquiry completes, a name request or page times out, and each open
 //!   connection is disconnected (Connection Timeout), so bluetoothd waits on
 //!   none of them, and their data are the shadow's from then on, each packet
@@ -71,7 +71,7 @@
 //!   [`Link`] and the [`HostController`] trait.
 use super::model::Model;
 use crate::counter::FREQUENCY_HZ;
-use alloc::{collections::VecDeque, vec, vec::Vec};
+use alloc::{collections::VecDeque, string::String, vec, vec::Vec};
 use core::fmt;
 
 pub mod acl;
@@ -79,6 +79,7 @@ pub mod l2cap;
 pub mod link;
 pub mod notes;
 pub mod policy;
+pub mod relend;
 pub mod scan;
 
 pub use link::{HostController, Link};
@@ -161,7 +162,7 @@ pub enum Cause {
 /// a lent controller, and its next ran nine minutes, its LE scan on, until
 /// it ended as a speaker connected; its next instance's bring-up was
 /// counted as the second restart and the controller was the model's for
-/// the rest of the boot.
+/// the rest of the boot, as a fallback then was.
 pub const RESTARTS: u64 = 2;
 
 /// Refused voice links whose end the bridge waits for, to keep from the
@@ -276,6 +277,20 @@ pub struct Counters {
     pub connections: usize,
     /// Connections the fallback ended for the guest.
     pub connections_ended: u64,
+    /// Times the bridge fell back, and times it lent the controller again
+    /// ([`relend`]).
+    pub fallbacks: u64,
+    pub relends: u64,
+    /// Times the shadow took over: each fallback and each attempt to lend
+    /// again that failed. What still waits for the controller is void then
+    /// ([`Link::returned`]).
+    pub returns: u64,
+    /// The attempts used of [`relend::ATTEMPTS`].
+    pub attempts: usize,
+    /// Since the last fallback: the commands the shadow answered, and the
+    /// HCI Resets among them that lent nothing.
+    pub modeled: u64,
+    pub modeled_resets: u64,
     /// Voice links (SCO, eSCO) peers asked for, which the bridge refused
     /// on the controller: the function carries no synchronous data.
     pub voice_refused: u64,
@@ -380,6 +395,19 @@ pub struct Bridge {
     refused_voice: VecDeque<[u8; 6]>,
     /// The guest's packets sent at which the next data line is logged.
     data_noted: u64,
+    /// The attempts to lend the controller again, and the one under way,
+    /// whose Reset of the guest is [`Self::pending`] while the bridge is
+    /// still fallen.
+    budget: relend::Budget,
+    attempt: Option<relend::Attempt>,
+    /// Whether the controller's transport failed, after which nothing
+    /// lends it again.
+    dead: bool,
+    /// The answers the controller still owes, which could pass for a new
+    /// command's.
+    owed: relend::Owed,
+    /// The last system count the bridge was given.
+    clock: u64,
     counters: Counters,
 }
 
@@ -393,6 +421,7 @@ const CREATE_CONNECTION_CANCEL: u16 = 0x0408;
 const REMOTE_NAME_REQUEST: u16 = 0x0419;
 const REMOTE_NAME_REQUEST_CANCEL: u16 = 0x041a;
 const RESET: u16 = 0x0c03;
+const HCI_RESET: [u8; 3] = [0x03, 0x0c, 0];
 const READ_BUFFER_SIZE: u16 = 0x1005;
 const READ_BD_ADDR: u16 = 0x1009;
 const LE_READ_BUFFER_SIZE: u16 = 0x2002;
@@ -507,6 +536,11 @@ fn address_at(p: &[u8], at: usize) -> Option<[u8; 6]> {
     p.get(at..at + 6)?.try_into().ok()
 }
 
+/// `counts` of the system counter in milliseconds.
+fn milliseconds(counts: u64) -> u64 {
+    counts * 1000 / FREQUENCY_HZ
+}
+
 /// A connection handle in an event's or command's two bytes.
 fn handle(low: u8, high: u8) -> u16 {
     u16::from_le_bytes([low, high]) & 0x0fff
@@ -542,6 +576,11 @@ impl Bridge {
             own: VecDeque::new(),
             refused_voice: VecDeque::new(),
             data_noted: DATA_NOTED,
+            budget: relend::Budget::default(),
+            attempt: None,
+            dead: false,
+            owed: relend::Owed::default(),
+            clock: 0,
             counters: Counters::default(),
         }
     }
@@ -575,8 +614,12 @@ impl Bridge {
     /// with them, as Linux's `hci_dev_do_reset` sets `cmd_cnt` to one: the
     /// answer that would give it back is dropped while the function is not
     /// configured, and the next HCI Reset would wait for it for good. The
-    /// connections the guest knew are gone for it.
+    /// connections the guest knew are gone for it. An attempt to lend the
+    /// controller again ends with its Reset.
     pub fn resync(&mut self) {
+        if self.attempt.is_some() {
+            self.attempt_failed("the guest reset or configured its function", self.clock);
+        }
         // A scan change cut short leaves the controller's scan unknown.
         if self
             .pending
@@ -639,9 +682,16 @@ impl Bridge {
         }
     }
 
-    /// Why the bridge fell back to the model, once it has.
+    /// Why the bridge fell back to the model, until the controller is lent
+    /// again.
     pub fn fallen(&self) -> Option<Fallback> {
         self.fallen
+    }
+
+    /// Whether the controller is sent anything now: it is lent, or being
+    /// lent again.
+    pub fn forwards(&self) -> bool {
+        self.fallen.is_none() || self.attempt.is_some()
     }
 
     pub fn counters(&self) -> Counters {
@@ -649,6 +699,7 @@ impl Bridge {
             le_scan: self.scan.chip,
             acl: self.acl.counters(),
             connections: self.acl.handles().len(),
+            attempts: self.budget.used(),
             ..self.counters
         }
     }
@@ -703,6 +754,7 @@ impl Bridge {
     /// One command of the guest, header included, whose length its header
     /// already matches.
     pub fn command(&mut self, packet: &[u8], now: u64) -> Vec<Step> {
+        self.clock = now;
         if self.pending.is_some() {
             self.backlog.push_back(packet.to_vec());
             return Vec::new();
@@ -725,8 +777,8 @@ impl Bridge {
             Some(shape) => vec![policy::refusal(packet, shape)],
             None => self.shadow.command(packet, now),
         };
-        if self.fallen.is_some() {
-            return guest(shadow);
+        if let Some(fallback) = self.fallen {
+            return self.fallen_command(fallback, packet, shadow, now);
         }
         // The second restart of the bring-up: the model answers its first
         // command after the reset, and everything after it.
@@ -773,8 +825,7 @@ impl Bridge {
             pending.unsent = Some(command);
             Vec::new()
         } else {
-            self.credits -= 1;
-            vec![Step::Chip(command)]
+            self.send(command)
         };
         self.pending = Some(pending);
         steps
@@ -788,8 +839,182 @@ impl Bridge {
         let Some(command) = self.pending.as_mut().and_then(|p| p.unsent.take()) else {
             return Vec::new();
         };
+        self.send(command)
+    }
+
+    /// Sends `command` for one of the controller's credits.
+    fn send(&mut self, command: ChipCommand) -> Vec<Step> {
         self.credits -= 1;
+        self.owed.sent(command.opcode());
         vec![Step::Chip(command)]
+    }
+
+    /// A command of the guest while the bridge is fallen, which the shadow
+    /// answered with `shadow`: the guest gets that, but for an HCI Reset
+    /// that may lend the controller again ([`relend`]), which goes to it.
+    fn fallen_command(
+        &mut self,
+        fallback: Fallback,
+        packet: &[u8],
+        shadow: Vec<Vec<u8>>,
+        now: u64,
+    ) -> Vec<Step> {
+        let reset = policy::forward(packet).filter(|(command, _)| command.opcode() == RESET);
+        // The reset goes at once, or, while an older one's answer may still
+        // come, once a read sent before it is answered.
+        let first = if self.owed.reset() {
+            self.owed.marker().and_then(policy::read)
+        } else {
+            reset.as_ref().map(|(command, _)| command.clone())
+        };
+        let due = !self.dead
+            && self
+                .budget
+                .next(fallback.cause)
+                .is_some_and(|from| now >= from);
+        let (Some((_, kind)), Some(first), true) = (&reset, first, due) else {
+            self.counters.modeled += 1;
+            self.counters.modeled_resets += u64::from(reset.is_some());
+            return guest(shadow);
+        };
+        let waited = now.saturating_sub(self.budget.since()) / FREQUENCY_HZ;
+        let number = self.budget.start(fallback.cause);
+        let marked = if first.opcode() == RESET {
+            String::new()
+        } else {
+            alloc::format!(
+                ", {:#06x} before it, as an older reset is unanswered",
+                first.opcode()
+            )
+        };
+        self.relend_note(alloc::format!(
+            "attempt {number} of {}: the guest's HCI Reset goes to the controller {waited} s \
+             after the model took over{marked}",
+            relend::ATTEMPTS
+        ));
+        self.attempt = Some(relend::Attempt {
+            number,
+            started: now,
+            reset: (first.opcode() == RESET).then_some(now),
+        });
+        // Nothing of the old session is left: whatever the controller sends
+        // before the reset's answer is stale, and its credit comes back.
+        self.own.clear();
+        self.refused_voice.clear();
+        self.scan_timeouts = 0;
+        self.late = None;
+        self.resync = true;
+        self.credits = 1;
+        self.pending = Some(Pending {
+            opcode: RESET,
+            chip_opcode: first.opcode(),
+            parameters: Vec::new(),
+            kind: Kind::Forward(*kind),
+            shadow,
+            deadline: now.saturating_add(relend::DEADLINE),
+            unsent: None,
+            slow: false,
+        });
+        self.counters.forwarded += 1;
+        self.send(first)
+    }
+
+    /// The controller answered the command in flight of `attempt`: after
+    /// the marker the reset goes to it; the reset's answer lends it again,
+    /// or, an error, leaves the shadow the guest's controller.
+    fn attempt_answered(
+        &mut self,
+        attempt: relend::Attempt,
+        chip: &Completion<'_>,
+        now: u64,
+    ) -> Vec<Step> {
+        let Some(sent) = attempt.reset else {
+            let Some((reset, _)) = policy::forward(&HCI_RESET) else {
+                unreachable!("HCI Reset is forwarded");
+            };
+            self.owed.clear();
+            self.attempt = Some(relend::Attempt {
+                reset: Some(now),
+                ..attempt
+            });
+            if let Some(pending) = self.pending.as_mut() {
+                pending.chip_opcode = RESET;
+            }
+            self.credits = 1;
+            self.counters.forwarded += 1;
+            return self.send(reset);
+        };
+        let Some(pending) = self.pending.as_ref() else {
+            return Vec::new();
+        };
+        let shadow = pending.shadow.first().and_then(|e| Completion::of(e));
+        let answer = policy::answer(policy::Forward::Strict, shadow.as_ref(), chip);
+        let returns = match answer {
+            Ok(returns) => returns,
+            Err(cause) => {
+                let shadow = self.attempt_failed(&alloc::format!("{cause}"), now);
+                return self.after(shadow, now);
+            }
+        };
+        self.relend_note(alloc::format!(
+            "attempt {} of {}: the controller answered the HCI Reset in {} ms, status {:#04x}: \
+             it is lent again",
+            attempt.number,
+            relend::ATTEMPTS,
+            milliseconds(now.saturating_sub(sent)),
+            chip.status
+        ));
+        self.attempt = None;
+        self.fallen = None;
+        self.budget.lent(now);
+        self.counters.relends += 1;
+        // bluetoothd's restarts are counted anew from this session's reset.
+        self.counters.restarts = 0;
+        self.unsorted_reset = None;
+        self.last_reset = true;
+        self.came_up = false;
+        self.pending
+            .take()
+            .into_iter()
+            .for_each(|pending| self.follow_answer(&pending, chip, now));
+        self.counters.passed += 1;
+        self.after(vec![chip.event(&returns)], now)
+    }
+
+    /// The attempt under way ends for the reason `why`, the shadow staying
+    /// the guest's controller: its answers to the guest's reset.
+    fn attempt_failed(&mut self, why: &str, now: u64) -> Vec<Vec<u8>> {
+        let Some(attempt) = self.attempt.take() else {
+            return Vec::new();
+        };
+        let ms = |since: u64| milliseconds(now.saturating_sub(since));
+        let reset = match attempt.reset {
+            Some(sent) => alloc::format!("{} ms after its HCI Reset was sent", ms(sent)),
+            None => String::from("its HCI Reset never sent"),
+        };
+        self.relend_note(alloc::format!(
+            "attempt {} of {} failed in {} ms, {reset}: {why}; the model stays the guest's \
+             controller",
+            attempt.number,
+            relend::ATTEMPTS,
+            ms(attempt.started)
+        ));
+        self.budget.failed(now);
+        self.counters.returns += 1;
+        self.counters.modeled += 1;
+        self.pending.take().map(|p| p.shadow).unwrap_or_default()
+    }
+
+    /// `events` for the guest, then the commands that waited.
+    fn after(&mut self, events: Vec<Vec<u8>>, now: u64) -> Vec<Step> {
+        let mut steps = guest(events);
+        steps.extend(self.next(now));
+        steps
+    }
+
+    /// Logs a re-lend line, past [`notes::NOTES`] too: the attempts are few.
+    fn relend_note(&mut self, line: String) {
+        self.notes.push(Note(alloc::format!("re-lend: {line}")));
     }
 
     /// Follows bluetoothd's sessions with the guest's command `opcode`, in
@@ -879,8 +1104,7 @@ impl Bridge {
             pending.unsent = Some(command);
             Vec::new()
         } else {
-            self.credits -= 1;
-            vec![Step::Chip(command)]
+            self.send(command)
         };
         self.pending = Some(pending);
         steps
@@ -927,8 +1151,8 @@ impl Bridge {
         true
     }
 
-    /// Falls back for good; the guest gets the shadow's answer to the
-    /// command in flight, then the end of each procedure the controller was
+    /// Falls back; the guest gets the shadow's answer to the command in
+    /// flight, then the end of each procedure the controller was
     /// running (an inquiry completes, a name request or page times out),
     /// which the shadow then no longer runs, and of each connection the
     /// guest was told of (Connection Timeout), and the commands that waited
@@ -951,7 +1175,12 @@ impl Bridge {
         cause: Cause,
         now: u64,
     ) -> Vec<Step> {
-        self.fallen.get_or_insert(Fallback { opcode, cause });
+        self.fallen = Some(Fallback { opcode, cause });
+        self.budget.fell(now);
+        self.counters.fallbacks += 1;
+        self.counters.returns += 1;
+        self.counters.modeled = 0;
+        self.counters.modeled_resets = 0;
         self.own.clear();
         let mut steps = guest(shadow);
         for running in core::mem::take(&mut self.running) {
@@ -993,11 +1222,32 @@ impl Bridge {
     /// One event from the host's controller. The answer to the command in
     /// flight becomes the guest's; a vendor event, credits alone or a stale
     /// answer is dropped, as is everything while the controller is kept out
-    /// or after the fallback; Number Of Completed Packets becomes the
+    /// or after a fallback; Number Of Completed Packets becomes the
     /// guest's ([`acl`]); a Hardware Error falls back, and the guest, whose
     /// controller the model now is, never sees it; every other event
     /// reaches the guest as it is.
     pub fn chip_event(&mut self, event: &[u8], now: u64) -> Vec<Step> {
+        self.clock = now;
+        // Every completion gives the controller's credits, a stale one and
+        // credits alone too.
+        if let [COMMAND_COMPLETE, _, credits, ..] | [COMMAND_STATUS, _, _, credits, ..] = *event {
+            self.credits = credits;
+        }
+        let completion = completes(event).then(|| Completion::of(event)).flatten();
+        if let Some(completion) = &completion {
+            self.owed.answered(completion.opcode);
+            if completion.opcode == RESET && !self.owed.reset() {
+                self.owed.clear();
+            }
+        }
+        if let (Some(attempt), Some(completion)) = (self.attempt, &completion)
+            && self
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.chip_opcode == completion.opcode)
+        {
+            return self.attempt_answered(attempt, completion, now);
+        }
         if self.fallen.is_some() || event.first() == Some(&VENDOR_EVENT) {
             self.counters.dropped += 1;
             return Vec::new();
@@ -1008,15 +1258,6 @@ impl Bridge {
             return self.fall(Cause::HardwareError(code), now);
         }
         if completes(event) {
-            // Every completion gives the controller's credits, a stale one
-            // and credits alone too.
-            match *event {
-                [COMMAND_COMPLETE, _, credits, ..] | [COMMAND_STATUS, _, _, credits, ..] => {
-                    self.credits = credits;
-                }
-                _ => {}
-            }
-            let completion = Completion::of(event);
             if let Some((opcode, sent)) = completion
                 .as_ref()
                 .and_then(|c| self.late.take_if(|l| l.0 == c.opcode))
@@ -1288,8 +1529,7 @@ impl Bridge {
                 pending.unsent = Some(next);
                 Vec::new()
             } else {
-                self.credits -= 1;
-                vec![Step::Chip(next)]
+                self.send(next)
             };
             self.pending = Some(pending);
             return sent;
@@ -1304,8 +1544,15 @@ impl Bridge {
     /// falls back, and the shadow's procedures that ended give their events
     /// once it has.
     pub fn advance(&mut self, now: u64) -> Vec<Step> {
+        self.clock = now;
         let mut steps = Vec::new();
-        if let Some(pending) = self.pending.as_ref().filter(|p| p.deadline <= now) {
+        if let Some(pending) = self.pending.as_ref().filter(|p| p.deadline <= now)
+            && self.attempt.is_some()
+        {
+            let why = alloc::format!("no answer to {:#06x}", pending.chip_opcode);
+            let shadow = self.attempt_failed(&why, now);
+            steps = self.after(shadow, now);
+        } else if let Some(pending) = self.pending.as_ref().filter(|p| p.deadline <= now) {
             let scan = matches!(pending.kind, Kind::Scan(_));
             if scan && self.scan_timeouts + 1 < SCAN_TIMEOUTS {
                 steps = self.scan_unanswered(now);
@@ -1383,10 +1630,15 @@ impl Bridge {
         pending.into_iter().chain(shadow).min()
     }
 
-    /// The host's controller failed: the bridge falls back.
+    /// The host's controller failed: the bridge falls back, for good.
     pub fn chip_failed(&mut self, now: u64) -> Vec<Step> {
+        self.dead = true;
         if self.fallen.is_some() {
-            return Vec::new();
+            if self.attempt.is_none() {
+                return Vec::new();
+            }
+            let shadow = self.attempt_failed("the host controller failed", now);
+            return self.after(shadow, now);
         }
         self.fall(Cause::HostFailed, now)
     }
