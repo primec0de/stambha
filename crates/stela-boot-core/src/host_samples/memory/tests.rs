@@ -2,6 +2,8 @@ use super::super::{EXITS, FETCH, HOST, SAMPLED, SCHEDULE};
 use super::*;
 use alloc::{vec, vec::Vec};
 
+const MEMCMP: usize = 3;
+
 /// `body`, then INT3 up to the next 16-byte boundary.
 fn filled(mut body: Vec<u8>) -> Vec<u8> {
     body.resize(body.len().next_multiple_of(16), INT3);
@@ -26,34 +28,9 @@ fn a_routine_ends_where_its_fill_starts() {
 }
 
 #[test]
-fn the_function_memcmp_calls_is_found_by_its_call() {
-    let call = |at: usize, target: i64, bytes: usize| {
-        let mut code = vec![0x90; bytes];
-        code[at] = CALL;
-        let relative = (target - at as i64 - 5) as i32;
-        code[at + 1..at + 5].copy_from_slice(&relative.to_le_bytes());
-        code
-    };
-    assert_eq!(tail_call(&call(106, 0xddd0, 209)), Some(0xddd0));
-    assert_eq!(tail_call(&call(106, -0x4000, 209)), Some(-0x4000));
-    // The end of the code still holds a whole call.
-    assert_eq!(tail_call(&call(204, 0x100, 209)), Some(0x100));
-    // Not a function's start, and a target inside the code.
-    assert_eq!(tail_call(&call(106, 0xddd4, 209)), None);
-    assert_eq!(tail_call(&call(106, 32, 209)), None);
-    assert_eq!(tail_call(&[0x90; 209]), None);
-}
-
-#[test]
 fn addresses_take_the_routine_that_holds_them() {
     let routines = Routines {
-        spans: [
-            (0x1000, 53),
-            (0x1040, 121),
-            (0x10c0, 0),
-            (0xf20, 209),
-            (0x9000, 396),
-        ],
+        spans: [(0x1000, 53), (0x1040, 121), (0x10c0, 0), (0xf20, 209)],
     };
     for (rip, expected) in [
         (0xfff, None),
@@ -64,10 +41,8 @@ fn addresses_take_the_routine_that_holds_them() {
         // A routine whose end was not found takes nothing.
         (0x10c0, None),
         (0xf20, Some(MEMCMP)),
-        // The function memcmp calls.
-        (0x9000, Some(MEMCMP)),
-        (0x918b, Some(MEMCMP)),
-        (0x918c, None),
+        (0xff0, Some(MEMCMP)),
+        (0xff1, None),
     ] {
         assert_eq!(routines.at(rip), expected, "{rip:#x}");
     }

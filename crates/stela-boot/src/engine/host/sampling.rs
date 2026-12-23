@@ -49,13 +49,13 @@ use super::local;
 use crate::output;
 use alloc::{boxed::Box, format, string::String, vec::Vec};
 use core::arch::asm;
-use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering::Relaxed};
 use stela_boot_core::block_samples::BlockRing;
 use stela_boot_core::host_samples::memory::{self, ROUTINES, Routines, memory_shares};
 use stela_boot_core::host_samples::{
     CLASSES, Counts, IDLE, NativeSample, OUTSIDE, PENDING, SAMPLED, Tags, charged, native, shares,
 };
+use stela_boot_core::memory_routines;
 use stela_compiler::x86_64::chain::ChainControl;
 use stela_engine::machine::engine::step_timing::{self, BlockSample, CodeRegion, NO_BLOCK, Phase};
 
@@ -283,8 +283,7 @@ pub(super) fn start(pe: usize, counters: [u32; SAMPLED], clear: Option<u32>, rea
         ));
         let mut line = String::from("PMU sampling: memory routines at image offset+bytes");
         let base = &raw const __ImageBase as u64;
-        let names = memory::NAMES.iter().chain(&["memcmp-tail"]);
-        for (name, (start, bytes)) in names.zip(routines().spans) {
+        for (name, (start, bytes)) in memory::NAMES.iter().zip(routines().spans) {
             line.push_str(&match bytes {
                 0 => format!(" {name}=none"),
                 bytes => format!(" {name}={:#x}+{bytes}", start.wrapping_sub(base)),
@@ -297,10 +296,6 @@ pub(super) fn start(pe: usize, counters: [u32; SAMPLED], clear: Option<u32>, rea
 
 unsafe extern "C" {
     static __ImageBase: u8;
-    fn memcpy(to: *mut c_void, from: *const c_void, bytes: usize) -> *mut c_void;
-    fn memmove(to: *mut c_void, from: *const c_void, bytes: usize) -> *mut c_void;
-    fn memset(to: *mut c_void, byte: i32, bytes: usize) -> *mut c_void;
-    fn memcmp(one: *const c_void, other: *const c_void, bytes: usize) -> i32;
 }
 
 /// Where this image's memory routines are, from their code
@@ -327,17 +322,14 @@ fn routines() -> Routines {
         let extent = memory::extent(bytes(start, memory::MAX_BYTES));
         (start, extent.unwrap_or(0) as u64)
     };
-    let [copy, moved, set, compare] = [
-        memcpy as *const () as u64,
-        memmove as *const () as u64,
-        memset as *const () as u64,
-        memcmp as *const () as u64,
-    ]
-    .map(span);
-    let tail = memory::tail_call(bytes(compare.0, compare.1 as usize))
-        .map_or((0, 0), |offset| span(compare.0.wrapping_add_signed(offset)));
     Routines {
-        spans: [copy, moved, set, compare, tail],
+        spans: [
+            memory_routines::memcpy as *const () as u64,
+            memory_routines::memmove as *const () as u64,
+            memory_routines::memset as *const () as u64,
+            memory_routines::memcmp as *const () as u64,
+        ]
+        .map(span),
     }
 }
 

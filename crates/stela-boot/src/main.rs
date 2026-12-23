@@ -268,6 +268,7 @@ fn acpi_checksum_fault(signature: [u8; 4]) {
 fn main() -> Status {
     // Before any Rust state exists: the system engine runs from this copy.
     let snapshot = system::take_snapshot();
+    stela_boot_core::memory_routines::detect_fast_strings();
     // Referenced, so the linker keeps the marker setup reads.
     core::hint::black_box(&MOUNT_INTERFACE);
     core::hint::black_box(&HOST_FIRMWARE_INTERFACE);

@@ -244,6 +244,8 @@ fn start(handoff: u64) -> Started {
     if handoff.magic != MAGIC {
         output::fatal("engine handoff has the wrong magic");
     }
+    // This image's copy was taken before `main` asked.
+    stela_boot_core::memory_routines::detect_fast_strings();
     // Before any output or console input: this image's copy has not looked
     // at COM1.
     crate::serial::adopt(handoff.serial_present);
