@@ -378,6 +378,19 @@ impl ParseState<'_> {
             }
             BLUETOOTH_TRACE => options.bluetooth_trace = true,
             BLUETOOTH_LEND => options.bluetooth_lend = true,
+            BLUETOOTH_FALLBACK_AT => {
+                let seconds = value()
+                    .and_then(|word| word.parse::<u32>().ok())
+                    .filter(|seconds| *seconds != 0)
+                    .ok_or(Error::BluetoothFallbackAt)?;
+                if options
+                    .bluetooth_fallback_at
+                    .replace(seconds.into())
+                    .is_some()
+                {
+                    return Err(Error::DuplicateBluetoothFallbackAt);
+                }
+            }
             WIFI_NATIVE => options.wifi_native = true,
             WIFI_NATIVE_PORT => options.wifi_native_port = true,
             NO_WIFI_NATIVE => options.no_wifi_native = true,

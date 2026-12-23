@@ -152,6 +152,8 @@ pub enum Error {
     DuplicateUsbAudio,
     DuplicateNoAudio,
     DuplicateNoBluetoothLend,
+    BluetoothFallbackAt,
+    DuplicateBluetoothFallbackAt,
     HleId,
     Constraint(Constraint),
     Target {
@@ -341,6 +343,10 @@ impl Error {
             Self::DuplicateUsbAudio => "--usb-audio occurs once",
             Self::DuplicateNoAudio => "--no-audio occurs once",
             Self::DuplicateNoBluetoothLend => "--no-bluetooth-lend occurs once",
+            Self::BluetoothFallbackAt => {
+                "--bluetooth-fallback-at needs a positive number of seconds"
+            }
+            Self::DuplicateBluetoothFallbackAt => "--bluetooth-fallback-at occurs once",
             Self::HleId => {
                 "--hle-off needs distinct routines separated by commas: memmove, bzero, memset, memcmp or strlen"
             }

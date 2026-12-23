@@ -412,6 +412,13 @@ pub fn vendor(opcode: u16) -> bool {
     opcode >> 10 == VENDOR_GROUP
 }
 
+/// The listed command `opcode`, which has no parameters, as the bridge's
+/// own; `None` for any other.
+pub fn read(opcode: u16) -> Option<ChipCommand> {
+    let [low, high] = opcode.to_le_bytes();
+    forward(&[low, high, 0]).map(|(command, _)| command)
+}
+
 /// `packet`, a whole command, as one for the host's controller, and how its
 /// answer becomes the guest's; `None` for a command the shadow answers,
 /// which a listed command of another parameter length is.

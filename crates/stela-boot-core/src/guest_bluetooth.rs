@@ -10,8 +10,9 @@
 //! no paired devices. That is a degraded answer, not Bluetooth, and the line
 //! says so once. A host controller is not lent to the guest unless the boot
 //! asks for it (`--bluetooth-lend`): it then sits behind the same module,
-//! which falls back to the model when the controller fails or stalls, and
-//! [`lend_line`] names it instead. A lent controller connects and pairs:
+//! which falls back to the model when the controller fails or stalls, until
+//! a later HCI Reset of the guest lends it again, and [`lend_line`] names it
+//! instead; while it is fallen back [`fallen_line`] repeats why. A lent controller connects and pairs:
 //! the log names the address the guest starts with
 //! ([`lend_address_line`]), each pairing step after [`PAIRING_PREFIX`],
 //! and its connections' counts ([`connections_line`]).
@@ -162,6 +163,67 @@ pub fn model_line(host_controller: bool, input: bool) -> Option<&'static str> {
     })
 }
 
+/// Seconds between a fallen lend's [`fallen_line`]s. A boot log's ring has
+/// kept as little as six minutes of running (T480 boot 57), which had pushed
+/// out the one line that named the fallback.
+pub const FALLEN_SECONDS: u64 = 120;
+
+/// What a lent controller's bridge counted since it fell back.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Fallen {
+    /// Seconds since, and which fallback of the boot it is.
+    pub seconds: u64,
+    pub fallback: u64,
+    /// Commands the model answered since, and the HCI Resets among them.
+    pub commands: u64,
+    pub resets: u64,
+    /// Attempts to lend again used, of how many, and those that succeeded
+    /// this boot.
+    pub attempts: usize,
+    pub most: usize,
+    pub lent_again: u64,
+}
+
+/// The line that repeats why a lent controller is the model's still.
+pub fn fallen_line(cause: &dyn core::fmt::Display, fallen: &Fallen) -> String {
+    let Fallen {
+        seconds,
+        fallback,
+        commands,
+        resets,
+        attempts,
+        most,
+        lent_again,
+    } = fallen;
+    format!(
+        "BLUETOOTH LEND STILL FALLEN BACK {cause}; {seconds} s ago, fallback {fallback} of this \
+         boot; the model answered {commands} commands since, {resets} HCI Resets among them; \
+         attempts to lend again used {attempts} of {most}, lent again {lent_again} times\n"
+    )
+}
+
+/// The line that says what `--bluetooth-fallback-at` will do: a boot that
+/// lends no controller has nothing to fall back from.
+pub fn fallback_test_line(at: u64, lends: bool) -> String {
+    let what = if lends {
+        "the lent controller's bridge is made to fall back once at that time"
+    } else {
+        "ignored, as this boot lends no controller"
+    };
+    format!("BLUETOOTH LEND TEST --bluetooth-fallback-at {at}: {what}\n")
+}
+
+/// The line that says the forced fallback fired, or, where the bridge had
+/// fallen back by itself (`forced` unset), that it did not.
+pub fn fallback_forced_line(at: u64, forced: bool) -> String {
+    let what = if forced {
+        "FIRED: a Timeout fallback was forced now, the controller did not fail"
+    } else {
+        "not forced: the bridge had already fallen back by itself"
+    };
+    format!("BLUETOOTH LEND TEST --bluetooth-fallback-at {at} {what}\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,6 +349,33 @@ mod tests {
             connections_line(1, 2, 1, 0, [10, 4, 7, 0, 0]),
             "BLUETOOTH LEND connections open=1 opened=2 closed=1 ended_by_fallback=0 acl \
              to_chip=10 (packets=4) to_guest=7 dropped_in=0 dropped_out=0\n"
+        );
+    }
+
+    #[test]
+    fn the_fallback_tests_lines_say_whether_it_fires() {
+        assert!(fallback_test_line(900, true).contains("-at 900: the lent controller's"));
+        assert!(fallback_test_line(900, false).contains("ignored"));
+        assert!(fallback_forced_line(900, true).contains("-at 900 FIRED"));
+        assert!(!fallback_forced_line(900, false).contains("FIRED"));
+    }
+
+    #[test]
+    fn the_fallen_line_repeats_the_cause_on_one_line() {
+        let fallen = Fallen {
+            seconds: 240,
+            fallback: 1,
+            commands: 443,
+            resets: 2,
+            attempts: 1,
+            most: 3,
+            lent_again: 0,
+        };
+        assert_eq!(
+            fallen_line(&"0x0c01 no answer in 8000 ms", &fallen),
+            "BLUETOOTH LEND STILL FALLEN BACK 0x0c01 no answer in 8000 ms; 240 s ago, fallback 1 \
+             of this boot; the model answered 443 commands since, 2 HCI Resets among them; \
+             attempts to lend again used 1 of 3, lent again 0 times\n"
         );
     }
 

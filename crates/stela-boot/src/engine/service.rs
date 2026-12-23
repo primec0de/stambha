@@ -518,7 +518,7 @@ impl Service {
             .filter(|_| due(BLUETOOTH, true, &mut turn))
         {
             let (packets, room, status) = devices.with(|devices| bluetooth.queued(devices));
-            bluetooth.status(status);
+            bluetooth.status(status, stamp);
             bluetooth.transmit(packets);
             let received = bluetooth.receive(room);
             if !received.is_empty() || bluetooth.failure_due() {

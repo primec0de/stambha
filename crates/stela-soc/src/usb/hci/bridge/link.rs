@@ -34,9 +34,23 @@ pub struct Link {
     waiting: VecDeque<Outbound>,
     /// The controller's packets the guest had no room for.
     held: VecDeque<Packet>,
+    /// The bridge's [`super::Counters::returns`] seen last.
+    returns: u64,
 }
 
 impl Link {
+    /// Drops what waits either way if the shadow took over since the last
+    /// turn, `returns` being the bridge's count: a session's end voids it,
+    /// and a reset that lends the controller again goes before nothing old.
+    /// Between, the controller is still polled, its packets going to the
+    /// bridge, which drops them: none piles up for the next session, and no
+    /// half-read frame grows old in its driver.
+    pub fn returned(&mut self, returns: u64) {
+        if core::mem::replace(&mut self.returns, returns) != returns {
+            self.clear();
+        }
+    }
+
     /// Queues the function's packets behind those still waiting.
     pub fn queue(&mut self, packets: impl IntoIterator<Item = Outbound>) {
         self.waiting.extend(packets);

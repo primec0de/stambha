@@ -123,12 +123,13 @@ impl Rig {
         self.chip.now = self.now;
         self.hci.set_time(self.now);
         let outbound: Vec<_> = core::iter::from_fn(|| self.hci.take()).collect();
-        // As the engine: after a failure or the fallback the controller is
-        // left alone.
-        if self.failed || self.hci.fallback().is_some() {
+        // As the engine: after a failure the controller is left alone.
+        if self.failed {
             self.link.clear();
             return;
         }
+        let returns = self.hci.bridge_counters().map_or(0, |c| c.returns);
+        self.link.returned(returns);
         self.link.queue(outbound);
         let room = self.hci.room_left();
         let received = self
@@ -452,6 +453,52 @@ fn bluetoothd_restarting_its_start_up_twice_falls_back_to_the_model() {
     assert_eq!(rig.chip.opcodes().last(), Some(&0x0c03));
     let counters = rig.hci.bridge_counters().unwrap();
     assert_eq!((counters.restarts, counters.late_restarts), (2, 0));
+}
+
+/// The controller leaves a command of a running session unanswered, and
+/// its answers and reports go on behind the fallen bridge: bluetoothd's
+/// next session, once the wait is over, runs its whole start-up and its
+/// scan on the controller, whose reset came first and whose old packets
+/// reached nobody.
+#[test]
+fn bluetoothds_next_session_after_a_fallback_runs_on_the_controller() {
+    let mut rig = Rig::started(Chip::intel());
+    rig.chip.advertisers = advertisers();
+    rig.command(&MAIN_CORE);
+    rig.command(&SCAN_START);
+    rig.run(200);
+    let name = packet(0x0c14, &[]);
+    let asked = rig.chip.opcodes().iter().filter(|o| **o == 0x0c14).count();
+    rig.chip.stall = Some((0x0c14, asked + 1));
+    rig.command(&name);
+    assert_eq!(rig.hci.fallback().unwrap().cause, Cause::Timeout);
+    let sent = rig.chip.received.len();
+    // A session begun too early is the model's, and nothing the controller
+    // still sends reaches the guest.
+    rig.command(&packet(0x0c03, &[]));
+    rig.chip.inject(vec![0x01, 1, 0]);
+    assert!(rig.run(11_000).is_empty());
+    assert_eq!(
+        (rig.chip.received.len(), rig.link.pending()),
+        (sent, (0, 0))
+    );
+    for command in commands(BRING_UP) {
+        rig.command(&command);
+    }
+    assert_eq!(rig.hci.fallback(), None);
+    assert_eq!(opcode(&rig.chip.received[sent]), 0x0c03);
+    rig.command(&MAIN_CORE);
+    rig.command(&SCAN_START);
+    let reports = rig.run(200);
+    assert!(
+        reports.iter().any(|e| e[0] == 0x3e),
+        "no advertiser: {reports:02x?}"
+    );
+    let counters = rig.hci.bridge_counters().unwrap();
+    assert_eq!(
+        (counters.fallbacks, counters.relends, counters.attempts),
+        (1, 1, 1)
+    );
 }
 
 /// dev64's Intel AX211 boot (Dell Inspiron 16 Plus 7630, 0.6.5-test3,

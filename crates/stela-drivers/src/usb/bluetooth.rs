@@ -369,7 +369,9 @@ impl<B: Io> Hci<B> {
 
     /// At most one completed USB chunk per receive pipe; packet framing crosses
     /// polls but never crosses Event/ACL pipes. Empty USB transfers yield no HCI
-    /// packet. Malformed frames fail closed and discard this poll's output.
+    /// packet. Malformed frames, and one still partial after [`PARTIAL_US`]
+    /// though this poll read its pipe, fail closed and discard this poll's
+    /// output.
     #[expect(
         clippy::result_large_err,
         reason = "The shared error preserves exact source and cleanup causes without allocating on propagation."
@@ -377,19 +379,11 @@ impl<B: Io> Hci<B> {
     pub fn poll(&mut self) -> Result<Vec<Packet>, Error> {
         self.open()?;
         let now = self.io.now_us();
-        for (pipe, since) in [
-            (Pipe::Event, self.events.since),
-            (Pipe::Acl, self.acl.since),
-        ] {
-            if since.is_some_and(|since| now.saturating_sub(since) >= PARTIAL_US) {
-                return Err(self.fail(ErrorKind::PartialTimeout(pipe)));
-            }
-        }
         let mut packets = Vec::new();
         for pipe in [Pipe::Event, Pipe::Acl] {
             let bytes = match self.io.receive(pipe) {
                 Ok(Some(bytes)) => bytes,
-                Ok(None) => continue,
+                Ok(None) => Vec::new(),
                 Err(failure) => return Err(self.fail(ErrorKind::Usb(failure))),
             };
             if bytes.len() > pipe.read_bytes() {
@@ -406,6 +400,12 @@ impl<B: Io> Hci<B> {
                 Ok(frames) => frames,
                 Err(failure) => return Err(self.fail(failure)),
             };
+            // Only once the pipe was read: the rest may have come long ago
+            // and waited for a late poll.
+            let overdue = |since| now.saturating_sub(since) >= PARTIAL_US;
+            if assembler.since.is_some_and(overdue) {
+                return Err(self.fail(ErrorKind::PartialTimeout(pipe)));
+            }
             for frame in frames {
                 let packet = match pipe {
                     Pipe::Event => Packet::Event(frame),

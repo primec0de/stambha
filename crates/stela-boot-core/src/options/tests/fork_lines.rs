@@ -99,7 +99,7 @@ fn on(option: &str) -> bool {
     value(option) == "on"
 }
 
-fn forks() -> [Fork; 32] {
+fn forks() -> [Fork; 33] {
     [
         Fork {
             valid: &["--acpi-hardware"],
@@ -348,6 +348,17 @@ fn forks() -> [Fork; 32] {
             set: |o, _| o.no_bluetooth_lend = true,
             bad: &[],
             duplicate: Some(Error::DuplicateNoBluetoothLend),
+        },
+        Fork {
+            valid: &["--bluetooth-fallback-at 1", "--bluetooth-fallback-at 900"],
+            set: |o, t| o.bluetooth_fallback_at = value(t).parse().ok(),
+            bad: &[
+                ("--bluetooth-fallback-at", Error::BluetoothFallbackAt),
+                ("--bluetooth-fallback-at 0", Error::BluetoothFallbackAt),
+                ("--bluetooth-fallback-at -1", Error::BluetoothFallbackAt),
+                ("--bluetooth-fallback-at x", Error::BluetoothFallbackAt),
+            ],
+            duplicate: Some(Error::DuplicateBluetoothFallbackAt),
         },
         Fork {
             valid: &["--iphone-tethering"],

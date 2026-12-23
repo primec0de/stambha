@@ -269,6 +269,38 @@ fn partial_packet_has_a_fixed_deadline_and_idle_endpoints_do_not() {
     assert_eq!(idle.state(), State::Open);
 }
 
+/// A poll that comes late, its caller having been kept off the processor,
+/// takes the rest of a frame that waited for it; one that finds a frame
+/// still partial fails.
+#[test]
+fn a_late_poll_reads_the_rest_of_a_frame_before_its_deadline_counts() {
+    let event = [0x0e, 4, 1, 3, 0x0c, 0];
+    let acl = [1, 0, 2, 0, 0xaa, 0xbb];
+    let mut model = Model::default();
+    model.events.push_back(Ok(event[..3].to_vec()));
+    model.acl.push_back(Ok(acl[..5].to_vec()));
+    let mut hci = Hci::from_io(binding(false), model);
+    assert!(hci.poll().unwrap().is_empty());
+    hci.io.clock = 5 * PARTIAL_US;
+    hci.io.events.push_back(Ok(event[3..].to_vec()));
+    hci.io.acl.push_back(Ok(acl[5..].to_vec()));
+    assert_eq!(
+        hci.poll().unwrap(),
+        [Packet::Event(event.to_vec()), Packet::Acl(acl.to_vec())]
+    );
+    assert_eq!(hci.state(), State::Open);
+    // Bytes that do not complete the frame are no reprieve.
+    hci.io.acl.push_back(Ok(acl[..2].to_vec()));
+    assert!(hci.poll().unwrap().is_empty());
+    hci.io.clock += PARTIAL_US;
+    hci.io.acl.push_back(Ok(acl[2..5].to_vec()));
+    assert_eq!(
+        hci.poll().unwrap_err().kind,
+        ErrorKind::PartialTimeout(Pipe::Acl)
+    );
+    assert_eq!(hci.state(), State::Failed);
+}
+
 #[test]
 fn malformed_events_and_acl_lengths_close_without_partial_delivery() {
     for bytes in [vec![0, 0], vec![0x0e, 2, 1, 3], vec![0x0f, 3, 0, 1, 3]] {

@@ -6,7 +6,7 @@ const ADDRESS: [u8; 6] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x02];
 /// The host controller's own address, as a test gives it.
 const CHIP_ADDRESS: [u8; 6] = [0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0x02];
 
-fn packet(opcode: u16, parameters: &[u8]) -> Vec<u8> {
+pub(super) fn packet(opcode: u16, parameters: &[u8]) -> Vec<u8> {
     let mut packet = opcode.to_le_bytes().to_vec();
     packet.push(parameters.len() as u8);
     packet.extend_from_slice(parameters);
@@ -14,7 +14,7 @@ fn packet(opcode: u16, parameters: &[u8]) -> Vec<u8> {
 }
 
 /// A Command Complete with `credits`, `status` and `returns`.
-fn complete(opcode: u16, credits: u8, status: u8, returns: &[u8]) -> Vec<u8> {
+pub(super) fn complete(opcode: u16, credits: u8, status: u8, returns: &[u8]) -> Vec<u8> {
     let [low, high] = opcode.to_le_bytes();
     let mut event = vec![
         COMMAND_COMPLETE,
@@ -28,13 +28,13 @@ fn complete(opcode: u16, credits: u8, status: u8, returns: &[u8]) -> Vec<u8> {
     event
 }
 
-fn status(opcode: u16, credits: u8, status: u8) -> Vec<u8> {
+pub(super) fn status(opcode: u16, credits: u8, status: u8) -> Vec<u8> {
     let [low, high] = opcode.to_le_bytes();
     vec![COMMAND_STATUS, 4, status, credits, low, high]
 }
 
 /// The events of `steps`, which must send nothing to the host's controller.
-fn events(steps: Vec<Step>) -> Vec<Vec<u8>> {
+pub(super) fn events(steps: Vec<Step>) -> Vec<Vec<u8>> {
     steps
         .into_iter()
         .map(|step| match step {
@@ -47,7 +47,7 @@ fn events(steps: Vec<Step>) -> Vec<Vec<u8>> {
 
 /// The command of `steps`, which must be exactly one for the host's
 /// controller.
-fn chip(steps: Vec<Step>) -> Vec<u8> {
+pub(super) fn chip(steps: Vec<Step>) -> Vec<u8> {
     match &steps[..] {
         [Step::Chip(command)] => command.bytes().to_vec(),
         _ => panic!("one command for the chip: {steps:02x?}"),

@@ -601,7 +601,8 @@ impl Hci {
             .unwrap_or_default()
     }
 
-    /// Why the bridge fell back to the model, once it has.
+    /// Why the bridge fell back to the model, until the controller is lent
+    /// again.
     pub fn fallback(&self) -> Option<bridge::Fallback> {
         self.state.bridge.as_ref()?.fallen()
     }
@@ -631,6 +632,20 @@ impl Hci {
         state.steps(steps);
     }
 
+    /// Makes the bridge fall back as if a command had timed out, for a test
+    /// (`--bluetooth-fallback-at`): whether it did, not having already.
+    pub fn force_fallback(&mut self) -> bool {
+        let state = &mut self.state;
+        let now = state.now;
+        let steps = state
+            .bridge
+            .as_mut()
+            .and_then(|bridge| bridge.force_fallback(now));
+        let forced = steps.is_some();
+        state.steps(steps.unwrap_or_default());
+        forced
+    }
+
     /// The function's trace since it was last taken.
     pub fn take_trace(&mut self) -> Vec<Traced> {
         core::mem::take(&mut self.state.trace)
@@ -648,11 +663,11 @@ impl Hci {
         self.state.capture.take()
     }
 
-    /// The next packet the guest sent for the host's controller; none once
-    /// the bridge fell back, which drops what was still queued.
+    /// The next packet the guest sent for the host's controller; none while
+    /// the bridge is fallen back, which drops what was still queued.
     pub fn take(&mut self) -> Option<Outbound> {
         let state = &mut self.state;
-        if state.bridge.as_ref().is_some_and(|b| b.fallen().is_some()) {
+        if state.bridge.as_ref().is_some_and(|b| !b.forwards()) {
             state.outbound.clear();
             return None;
         }
